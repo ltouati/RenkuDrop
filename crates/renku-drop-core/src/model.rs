@@ -372,6 +372,22 @@ pub fn sanitize_display_text(input: &str) -> String {
     out
 }
 
+pub fn sanitize_display_text_capped(input: &str, max_chars: usize) -> String {
+    let stripped = strip_ansi_sequences(input);
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in stripped.chars() {
+        if !is_unsafe_display_char(ch) {
+            if count >= max_chars {
+                break;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
 pub fn sanitize_multiline_text(input: &str) -> String {
     let stripped = strip_ansi_sequences(input);
     let mut out = String::with_capacity(stripped.len());

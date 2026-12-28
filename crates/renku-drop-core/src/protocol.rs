@@ -4,12 +4,13 @@
 #![forbid(unsafe_code)]
 
 use crate::model::{
-    DropSettings, FileDto, LOCALSEND_PROTOCOL_VERSION, LocalSendInfoDto, MAX_OFFER_FILES,
-    MAX_OFFER_TOTAL_BYTES, MAX_TEXT_SNIPPET_BYTES, OutgoingFileItem, PeerDevice,
+    AnnouncementDto, DropSettings, FileDto, LOCALSEND_PROTOCOL_VERSION, LocalSendInfoDto,
+    MAX_OFFER_FILES, MAX_OFFER_TOTAL_BYTES, MAX_TEXT_SNIPPET_BYTES, OutgoingFileItem, PeerDevice,
     PrepareUploadRequestDto, PrepareUploadResponseDto, ReceiveMode, TransferDirection,
     TransferHistoryEntry, TransferOutcome, constant_time_eq, constant_time_hash_eq,
     ensure_private_or_safe_dir, finalize_unique_dest_file, now_epoch_secs, random_hex,
-    sanitize_alias, sanitize_display_text, sanitize_multiline_text, sanitize_received_filename,
+    sanitize_alias, sanitize_display_text, sanitize_display_text_capped, sanitize_multiline_text,
+    sanitize_received_filename,
 };
 use crate::tls::{TlsIdentity, build_client_config, build_server_config};
 use rustls::pki_types::ServerName;
@@ -884,7 +885,7 @@ fn serve_http_request<S: Read + Write>(
         ("POST", "/api/localsend/v2/register") => {
             let body = read_body_to_vec(&mut reader, &head, 16 * 1024)?;
             if let Ok(dto) = serde_json::from_slice::<crate::model::AnnouncementDto>(&body) {
-                let fp = sanitize_display_text(&dto.fingerprint);
+                let fp = sanitize_display_text_capped(&dto.fingerprint, 128);
                 if !fp.is_empty() && !fp.eq_ignore_ascii_case(fingerprint) && dto.port > 0 {
                     let alias = {
                         let a = sanitize_alias(&dto.alias);
@@ -896,17 +897,17 @@ fn serve_http_request<S: Read + Write>(
                     };
                     let peer = PeerDevice {
                         alias,
-                        version: sanitize_display_text(&dto.version),
+                        version: sanitize_display_text_capped(&dto.version, 16),
                         device_model: dto
                             .device_model
                             .as_deref()
-                            .map(sanitize_display_text)
+                            .map(|s| sanitize_display_text_capped(s, 64))
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| "Device".into()),
                         device_type: dto
                             .device_type
                             .as_deref()
-                            .map(sanitize_display_text)
+                            .map(|s| sanitize_display_text_capped(s, 24))
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| "desktop".into()),
                         fingerprint: fp,
@@ -1419,6 +1420,52 @@ enum ClientStream {
     Plain(TcpStream),
 }
 
+impl ClientStream {
+    fn set_read_timeout(&self, dur: Duration) -> Result<(), String> {
+        let sock = match self {
+            Self::Tls(s) => &s.sock,
+            Self::Plain(s) => s,
+        };
+        sock.set_read_timeout(Some(dur))
+            .map_err(|e| format!("failed to set socket read timeout: {e}"))
+    }
+
+    fn set_write_timeout(&self, dur: Duration) -> Result<(), String> {
+        let sock = match self {
+            Self::Tls(s) => &s.sock,
+            Self::Plain(s) => s,
+        };
+        sock.set_write_timeout(Some(dur))
+            .map_err(|e| format!("failed to set socket write timeout: {e}"))
+    }
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a mut ClientStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(rem) = self.deadline.checked_duration_since(Instant::now()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "overall response deadline exceeded",
+            ));
+        };
+        if rem.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "overall response deadline exceeded",
+            ));
+        }
+        self.stream
+            .set_read_timeout(rem)
+            .map_err(std::io::Error::other)?;
+        self.stream.read(buf)
+    }
+}
+
 impl Read for ClientStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
@@ -1444,21 +1491,34 @@ impl Write for ClientStream {
     }
 }
 
-fn connect_peer_timeout(
+fn connect_peer_durations(
     ip: &str,
     port: u16,
     use_https: bool,
     expected_fp: Option<String>,
-    read_timeout_secs: u64,
+    connect_timeout: Duration,
+    io_timeout: Duration,
 ) -> Result<(ClientStream, Arc<std::sync::OnceLock<String>>), String> {
     let parsed_ip: IpAddr = ip
         .parse()
         .map_err(|_| format!("invalid IP address '{ip}'"))?;
     let addr = SocketAddr::new(parsed_ip, port);
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+    let tcp = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(read_timeout_secs)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
+    wrap_client_stream(tcp, use_https, expected_fp, io_timeout)
+}
+
+fn wrap_client_stream(
+    tcp: TcpStream,
+    use_https: bool,
+    expected_fp: Option<String>,
+    io_timeout: Duration,
+) -> Result<(ClientStream, Arc<std::sync::OnceLock<String>>), String> {
+    let clamped = io_timeout.max(Duration::from_millis(50));
+    tcp.set_read_timeout(Some(clamped))
+        .map_err(|e| format!("failed to set read timeout: {e}"))?;
+    tcp.set_write_timeout(Some(clamped))
+        .map_err(|e| format!("failed to set write timeout: {e}"))?;
 
     if use_https {
         let (cfg, observed) = build_client_config(expected_fp)?;
@@ -1469,6 +1529,23 @@ fn connect_peer_timeout(
     } else {
         Ok((ClientStream::Plain(tcp), Arc::new(std::sync::OnceLock::new())))
     }
+}
+
+fn connect_peer_timeout(
+    ip: &str,
+    port: u16,
+    use_https: bool,
+    expected_fp: Option<String>,
+    read_timeout_secs: u64,
+) -> Result<(ClientStream, Arc<std::sync::OnceLock<String>>), String> {
+    connect_peer_durations(
+        ip,
+        port,
+        use_https,
+        expected_fp,
+        Duration::from_secs(5),
+        Duration::from_secs(read_timeout_secs),
+    )
 }
 
 fn connect_peer(
@@ -1493,8 +1570,14 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
-fn read_http_response<R: Read>(stream: &mut R, max_body: usize) -> Result<HttpResponse, String> {
-    let mut reader = BufReader::new(stream);
+fn read_http_response(
+    stream: &mut ClientStream,
+    max_headers: usize,
+    max_body: usize,
+    deadline: Instant,
+) -> Result<HttpResponse, String> {
+    let mut dr = DeadlineReader { stream, deadline };
+    let mut reader = BufReader::new(&mut dr);
     let mut status_line = String::new();
     let n = read_bounded_line(&mut reader, &mut status_line, 4096)?;
     if n == 0 {
@@ -1515,7 +1598,7 @@ fn read_http_response<R: Read>(stream: &mut R, max_body: usize) -> Result<HttpRe
             return Err("unexpected EOF in response headers".into());
         }
         total_hdr += rn;
-        if total_hdr > MAX_HTTP_HEADER_BYTES {
+        if total_hdr > max_headers {
             return Err("response headers too large".into());
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -1551,15 +1634,89 @@ fn read_http_response<R: Read>(stream: &mut R, max_body: usize) -> Result<HttpRe
             .read_exact(&mut body)
             .map_err(|e| format!("failed reading response body: {e}"))?;
     } else {
-        let mut limited = reader.take((max_body + 1) as u64);
-        let _ = limited.read_to_end(&mut body);
-        body.truncate(max_body);
+        let mut buf = [0u8; 4096];
+        loop {
+            let remaining_cap = max_body.saturating_sub(body.len());
+            if remaining_cap == 0 {
+                break;
+            }
+            let want = buf.len().min(remaining_cap);
+            match reader.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(k) => body.extend_from_slice(&buf[..k]),
+                Err(e) => return Err(format!("failed reading response body: {e}")),
+            }
+        }
     }
     Ok(HttpResponse { status, body })
 }
 
+fn peer_from_info_dto(
+    info: LocalSendInfoDto,
+    ip: &str,
+    port: u16,
+    use_https: bool,
+    observed_fp: Option<&str>,
+    own_fingerprint: Option<&str>,
+) -> Result<PeerDevice, String> {
+    let fp = if use_https {
+        // Fail closed on HTTPS: identity must come from the verified TLS peer certificate.
+        let Some(obs) = observed_fp.filter(|s| !s.is_empty()) else {
+            return Err("missing TLS certificate fingerprint".into());
+        };
+        sanitize_display_text_capped(obs, 128)
+    } else {
+        sanitize_display_text_capped(&info.fingerprint, 128)
+    };
+    if fp.is_empty() {
+        return Err("peer returned empty fingerprint".into());
+    }
+    if let Some(own) = own_fingerprint
+        && (fp.eq_ignore_ascii_case(own)
+            || sanitize_display_text_capped(&info.fingerprint, 128).eq_ignore_ascii_case(own))
+    {
+        return Err("ignored self device".into());
+    }
+    Ok(PeerDevice {
+        alias: {
+            let a = sanitize_alias(&info.alias);
+            if a.is_empty() { ip.to_string() } else { a }
+        },
+        version: sanitize_display_text_capped(&info.version, 16),
+        device_model: info
+            .device_model
+            .as_deref()
+            .map(|s| sanitize_display_text_capped(s, 64))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Device".into()),
+        device_type: info
+            .device_type
+            .as_deref()
+            .map(|s| sanitize_display_text_capped(s, 24))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "desktop".into()),
+        fingerprint: fp,
+        ip: ip.to_string(),
+        port,
+        protocol: if use_https { "https" } else { "http" }.to_string(),
+        last_seen_epoch: now_epoch_secs(),
+    })
+}
+
 pub fn probe_peer_info(ip: &str, port: u16, use_https: bool) -> Result<PeerDevice, String> {
-    let (mut stream, observed) = connect_peer_timeout(ip, port, use_https, None, 5)?;
+    probe_peer_info_checked(ip, port, use_https, None)
+}
+
+pub fn probe_peer_info_checked(
+    ip: &str,
+    port: u16,
+    use_https: bool,
+    own_fingerprint: Option<&str>,
+) -> Result<PeerDevice, String> {
+    let io_timeout = Duration::from_secs(5);
+    let (mut stream, observed) =
+        connect_peer_durations(ip, port, use_https, None, Duration::from_secs(3), io_timeout)?;
+    let deadline = Instant::now() + io_timeout;
     let host = format_host_header(ip, port);
     let req = format!(
         "GET /api/localsend/v2/info HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
@@ -1568,39 +1725,142 @@ pub fn probe_peer_info(ip: &str, port: u16, use_https: bool) -> Result<PeerDevic
         .write_all(req.as_bytes())
         .map_err(|e| format!("probe write failed: {e}"))?;
     let _ = stream.flush();
-    let resp = read_http_response(&mut stream, 64 * 1024)?;
+    let resp = read_http_response(&mut stream, 8 * 1024, 16 * 1024, deadline)?;
     if resp.status != 200 {
         return Err(format!("peer returned HTTP {}", resp.status));
     }
     let info: LocalSendInfoDto = serde_json::from_slice(&resp.body)
         .map_err(|e| format!("invalid peer info JSON: {e}"))?;
-    let fp = observed
-        .get()
-        .cloned()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| sanitize_display_text(&info.fingerprint));
-    Ok(PeerDevice {
-        alias: {
-            let a = sanitize_alias(&info.alias);
-            if a.is_empty() { ip.to_string() } else { a }
-        },
-        version: sanitize_display_text(&info.version),
-        device_model: info
-            .device_model
-            .as_deref()
-            .map(sanitize_display_text)
-            .unwrap_or_else(|| "Device".into()),
-        device_type: info
-            .device_type
-            .as_deref()
-            .map(sanitize_display_text)
-            .unwrap_or_else(|| "desktop".into()),
-        fingerprint: fp,
-        ip: ip.to_string(),
+    peer_from_info_dto(
+        info,
+        ip,
         port,
-        protocol: if use_https { "https" } else { "http" }.to_string(),
-        last_seen_epoch: now_epoch_secs(),
+        use_https,
+        observed.get().map(String::as_str),
+        own_fingerprint,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisterError {
+    SelfDevice,
+    HttpStatus(u16),
+    Transport(String),
+}
+
+impl std::fmt::Display for RegisterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SelfDevice => write!(f, "ignored self device"),
+            Self::HttpStatus(code) => write!(f, "peer register returned HTTP {code}"),
+            Self::Transport(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+fn send_register_on_stream(
+    mut stream: ClientStream,
+    observed: Arc<std::sync::OnceLock<String>>,
+    ip: &str,
+    port: u16,
+    use_https: bool,
+    local_announcement: &AnnouncementDto,
+    deadline: Instant,
+) -> Result<PeerDevice, RegisterError> {
+    let body = serde_json::to_vec(local_announcement)
+        .map_err(|e| RegisterError::Transport(format!("failed to serialize register payload: {e}")))?;
+    let host = format_host_header(ip, port);
+    let req = format!(
+        "POST /api/localsend/v2/register HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        let _ = stream.set_read_timeout(rem);
+        let _ = stream.set_write_timeout(rem);
+    } else {
+        return Err(RegisterError::Transport("register deadline exceeded".into()));
+    }
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| RegisterError::Transport(format!("register header write failed: {e}")))?;
+    stream
+        .write_all(&body)
+        .map_err(|e| RegisterError::Transport(format!("register body write failed: {e}")))?;
+    let _ = stream.flush();
+    let resp = read_http_response(&mut stream, 8 * 1024, 16 * 1024, deadline)
+        .map_err(RegisterError::Transport)?;
+    if resp.status != 200 {
+        return Err(RegisterError::HttpStatus(resp.status));
+    }
+    let info: LocalSendInfoDto = serde_json::from_slice(&resp.body)
+        .map_err(|e| RegisterError::Transport(format!("invalid peer register JSON: {e}")))?;
+    peer_from_info_dto(
+        info,
+        ip,
+        port,
+        use_https,
+        observed.get().map(String::as_str),
+        Some(&local_announcement.fingerprint),
+    )
+    .map_err(|e| {
+        if e == "ignored self device" {
+            RegisterError::SelfDevice
+        } else {
+            RegisterError::Transport(e)
+        }
     })
+}
+
+/// Perform a LocalSend v2 `POST /api/localsend/v2/register` handshake with a peer,
+/// enforcing an overall wall-clock `io_timeout` across TLS handshake + response body.
+pub fn register_with_peer(
+    ip: &str,
+    port: u16,
+    use_https: bool,
+    expected_fp: Option<String>,
+    local_announcement: &AnnouncementDto,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<PeerDevice, RegisterError> {
+    let (stream, observed) = connect_peer_durations(
+        ip,
+        port,
+        use_https,
+        expected_fp,
+        connect_timeout,
+        io_timeout,
+    )
+    .map_err(RegisterError::Transport)?;
+    let deadline = Instant::now() + io_timeout;
+    send_register_on_stream(
+        stream,
+        observed,
+        ip,
+        port,
+        use_https,
+        local_announcement,
+        deadline,
+    )
+}
+
+/// HTTPS-only LocalSend v2 `POST /api/localsend/v2/register` handshake for discovery and
+/// manual IP connections (never silently downgrades HTTPS to plaintext HTTP).
+pub fn register_with_peer_https(
+    ip: &str,
+    port: u16,
+    local_announcement: &AnnouncementDto,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<PeerDevice, RegisterError> {
+    register_with_peer(
+        ip,
+        port,
+        true,
+        None,
+        local_announcement,
+        connect_timeout,
+        io_timeout,
+    )
 }
 
 pub fn send_text_to_peer(
@@ -1656,7 +1916,13 @@ pub fn send_text_to_peer(
         .and_then(|()| stream.flush())
         .map_err(|e| SendError::Protocol(format!("send failed: {e}")))?;
 
-    let resp = read_http_response(&mut stream, 64 * 1024).map_err(SendError::Protocol)?;
+    let resp = read_http_response(
+        &mut stream,
+        MAX_HTTP_HEADER_BYTES,
+        64 * 1024,
+        Instant::now() + Duration::from_secs(65),
+    )
+    .map_err(SendError::Protocol)?;
     match resp.status {
         204 => {}
         200 => {
@@ -1686,7 +1952,13 @@ pub fn send_text_to_peer(
                 .and_then(|()| s2.write_all(clean.as_bytes()))
                 .and_then(|()| s2.flush())
                 .map_err(|e| SendError::Protocol(format!("text upload failed: {e}")))?;
-            let r2 = read_http_response(&mut s2, 16 * 1024).map_err(SendError::Protocol)?;
+            let r2 = read_http_response(
+                &mut s2,
+                MAX_HTTP_HEADER_BYTES,
+                16 * 1024,
+                Instant::now() + Duration::from_secs(65),
+            )
+            .map_err(SendError::Protocol)?;
             if r2.status != 200 {
                 return Err(SendError::Protocol(format!(
                     "text upload failed (HTTP {})",
@@ -1778,7 +2050,13 @@ pub fn send_files_to_peer(
         .and_then(|()| stream.flush())
         .map_err(|e| SendError::Protocol(format!("prepare-upload write failed: {e}")))?;
 
-    let resp = read_http_response(&mut stream, 256 * 1024).map_err(SendError::Protocol)?;
+    let resp = read_http_response(
+        &mut stream,
+        MAX_HTTP_HEADER_BYTES,
+        256 * 1024,
+        Instant::now() + Duration::from_secs(65),
+    )
+    .map_err(SendError::Protocol)?;
     let prep: PrepareUploadResponseDto = match resp.status {
         200 => serde_json::from_slice(&resp.body)
             .map_err(|e| SendError::Protocol(format!("invalid prepare-upload response: {e}")))?,
@@ -1880,8 +2158,13 @@ pub fn send_files_to_peer(
                 }
             }
             let _ = up_stream.flush();
-            let up_resp =
-                read_http_response(&mut up_stream, 16 * 1024).map_err(SendError::Protocol)?;
+            let up_resp = read_http_response(
+                &mut up_stream,
+                MAX_HTTP_HEADER_BYTES,
+                16 * 1024,
+                Instant::now() + Duration::from_secs(65),
+            )
+            .map_err(SendError::Protocol)?;
             if up_resp.status != 200 {
                 return Err(SendError::Protocol(format!(
                     "upload {} failed (HTTP {})",
@@ -2031,6 +2314,7 @@ fn parse_query_string(q: &str) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use crate::model::collect_files_from_path;
 
     fn test_temp_dir(label: &str) -> PathBuf {
@@ -2154,7 +2438,13 @@ mod tests {
         st.write_all(hdr.as_bytes()).unwrap();
         st.write_all(&body).unwrap();
         st.flush().unwrap();
-        let r_trunc = read_http_response(&mut st, 16 * 1024).unwrap();
+        let r_trunc = read_http_response(
+            &mut st,
+            MAX_HTTP_HEADER_BYTES,
+            16 * 1024,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
         assert_eq!(r_trunc.status, 200);
         let prep_trunc: PrepareUploadResponseDto = serde_json::from_slice(&r_trunc.body).unwrap();
         assert!(prep_trunc.files.contains_key("t1"));
@@ -2194,5 +2484,171 @@ mod tests {
         server.stop();
         let _ = std::fs::remove_dir_all(&dl_dir);
         let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn register_with_peer_round_trip_no_downgrade_and_slowloris_deadline() {
+        let base = std::env::temp_dir().join(format!(
+            "renku_drop_reg_test_{}_{}",
+            std::process::id(),
+            random_hex(6).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let srv_id = TlsIdentity::generate_ephemeral().unwrap();
+        let srv_settings = DropSettings {
+            alias: "iPhone-Test".into(),
+            receive_mode: ReceiveMode::AskFirst,
+            pin: None,
+            download_dir: base.clone(),
+            port: 0,
+        };
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<ServerEvent>(32);
+        let https_srv = start_drop_server(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            srv_id.clone(),
+            srv_settings.clone(),
+            true,
+            ev_tx,
+        )
+        .unwrap();
+
+        let local_ann = AnnouncementDto {
+            alias: "RenkuOS".into(),
+            version: crate::model::LOCALSEND_PROTOCOL_VERSION.into(),
+            device_model: Some("RenkuOS".into()),
+            device_type: Some("desktop".into()),
+            fingerprint: "B".repeat(64),
+            port: 53317,
+            protocol: "https".into(),
+            download: false,
+            announce: false,
+        };
+
+        // 1. HTTPS register round-trip discovers server AND registers client on server
+        let discovered = register_with_peer_https(
+            "127.0.0.1",
+            https_srv.local_addr.port(),
+            &local_ann,
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(discovered.alias, "iPhone-Test");
+        assert_eq!(discovered.protocol, "https");
+        assert_eq!(discovered.fingerprint, srv_id.fingerprint);
+
+        let mut registered_on_server = None;
+        for _ in 0..10 {
+            if let Ok(ServerEvent::PeerRegistered(p)) =
+                ev_rx.recv_timeout(Duration::from_secs(1))
+            {
+                registered_on_server = Some(p);
+                break;
+            }
+        }
+        let reg = registered_on_server.expect("server must receive PeerRegistered");
+        assert_eq!(reg.alias, "RenkuOS");
+        assert_eq!(reg.fingerprint, "B".repeat(64));
+
+        // 2. Own fingerprint is rejected with RegisterError::SelfDevice
+        let mut self_ann = local_ann.clone();
+        self_ann.fingerprint = srv_id.fingerprint.clone();
+        assert_eq!(
+            register_with_peer_https(
+                "127.0.0.1",
+                https_srv.local_addr.port(),
+                &self_ann,
+                Duration::from_secs(2),
+                Duration::from_secs(3),
+            ),
+            Err(RegisterError::SelfDevice)
+        );
+        // probe_peer_info_checked also rejects own fingerprint
+        assert!(
+            probe_peer_info_checked(
+                "127.0.0.1",
+                https_srv.local_addr.port(),
+                true,
+                Some(&srv_id.fingerprint),
+            )
+            .is_err()
+        );
+        https_srv.stop();
+
+        // 3. HTTPS-only register NEVER silently downgrades to a plain-HTTP peer
+        let (ev_tx2, _ev_rx2) = mpsc::sync_channel::<ServerEvent>(32);
+        let http_srv = start_drop_server(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            srv_id.clone(),
+            DropSettings {
+                alias: "PlainHttpPeer".into(),
+                ..srv_settings
+            },
+            false,
+            ev_tx2,
+        )
+        .unwrap();
+        assert!(
+            register_with_peer_https(
+                "127.0.0.1",
+                http_srv.local_addr.port(),
+                &local_ann,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .is_err()
+        );
+        // Explicit plain-HTTP register still works when caller explicitly requests use_https=false
+        let explicit_http = register_with_peer(
+            "127.0.0.1",
+            http_srv.local_addr.port(),
+            false,
+            None,
+            &local_ann,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(explicit_http.alias, "PlainHttpPeer");
+        assert_eq!(explicit_http.protocol, "http");
+        http_srv.stop();
+
+        // 4. Slowloris tarpit peer trickling 1 byte every 120ms is aborted by overall deadline
+        let tarpit = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tarpit_port = tarpit.local_addr().unwrap().port();
+        let tarpit_thread = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = tarpit.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+                let _ = s.read(&mut req_buf);
+                for &b in b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{}" {
+                    if s.write_all(&[b]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+        });
+        let started = Instant::now();
+        let slow_res = register_with_peer(
+            "127.0.0.1",
+            tarpit_port,
+            false,
+            None,
+            &local_ann,
+            Duration::from_secs(1),
+            Duration::from_millis(350),
+        );
+        let elapsed = started.elapsed();
+        assert!(slow_res.is_err());
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "slowloris peer exceeded total deadline: {elapsed:?}"
+        );
+        let _ = tarpit_thread.join();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -14,7 +14,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, TextRun, Window, div, px, rgb, rgba,
 };
 use renku_drop_core::discovery::{
-    DiscoveryConfig, DiscoveryHandle, detect_local_ipv4, start_discovery,
+    DiscoveryConfig, DiscoveryHandle, build_announcement, detect_local_ipv4, start_discovery,
 };
 use renku_drop_core::model::{
     DropSettings, LOCALSEND_DEFAULT_PORT, LOCALSEND_PROTOCOL_VERSION, LocalSendInfoDto,
@@ -26,8 +26,9 @@ use renku_drop_core::model::{
     sanitize_received_filename, save_history,
 };
 use renku_drop_core::protocol::{
-    DropServerHandle, IncomingOffer, OfferDecision, SendError, ServerEvent, TransferProgress,
-    probe_peer_info, send_files_to_peer, send_text_to_peer, start_drop_server,
+    DropServerHandle, IncomingOffer, OfferDecision, RegisterError, SendError, ServerEvent,
+    TransferProgress, probe_peer_info_checked, register_with_peer_https, send_files_to_peer,
+    send_text_to_peer, start_drop_server,
 };
 use renku_drop_core::tls::TlsIdentity;
 use renku_kit::animation::{Motion, RenkuAnimateExt};
@@ -141,6 +142,7 @@ pub struct DropView {
     local_ip: String,
     fingerprint: String,
     active_port: u16,
+    use_https: bool,
     server_listening: bool,
     server_handle: Option<DropServerHandle>,
     discovery_handle: Option<DiscoveryHandle>,
@@ -266,7 +268,7 @@ impl DropView {
                 alias: settings.alias.clone(),
                 fingerprint: fingerprint.clone(),
                 multicast_port: LOCALSEND_DEFAULT_PORT,
-                server_port: active_port,
+                server_port: if server_listening { active_port } else { 0 },
                 protocol: if cfg.use_https { "https" } else { "http" }.to_string(),
             },
             peer_tx,
@@ -315,6 +317,7 @@ impl DropView {
             local_ip,
             fingerprint,
             active_port,
+            use_https: cfg.use_https,
             server_listening,
             server_handle,
             discovery_handle,
@@ -463,24 +466,7 @@ impl DropView {
     }
 
     fn upsert_peer(&mut self, peer: PeerDevice) {
-        if peer.fingerprint.is_empty() || peer.port == 0 {
-            return;
-        }
-        if let Some(existing) = self.peers.iter_mut().find(|p| {
-            p.ip == peer.ip
-                && p.port == peer.port
-                && p.fingerprint.eq_ignore_ascii_case(&peer.fingerprint)
-        }) {
-            // Never silently downgrade an HTTPS peer to plaintext HTTP
-            let keep_https = existing.is_https() && !peer.is_https();
-            *existing = peer;
-            if keep_https {
-                existing.protocol = "https".to_string();
-            }
-        } else if self.peers.len() < MAX_PEERS {
-            self.peers.push(peer);
-        }
-        self.peers.sort_by(|a, b| a.alias.cmp(&b.alias));
+        upsert_peer_into(&mut self.peers, &self.fingerprint, peer);
     }
 
     fn poll_events(&mut self, cx: &mut Context<Self>) -> bool {
@@ -797,10 +783,37 @@ impl DropView {
         self.probing_ip = true;
         let ok_msg = self.catalog.tr("Device connected").to_string();
         let fail_msg = self.catalog.tr("Could not reach device").to_string();
+        let own_fp = self.fingerprint.clone();
+        let announced_port = if self.server_listening {
+            self.active_port
+        } else {
+            0
+        };
+        let local_ann = build_announcement(
+            &self.settings.alias,
+            &own_fp,
+            announced_port,
+            if self.use_https { "https" } else { "http" },
+            false,
+        );
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { probe_peer_info(&ip, port, true) })
+                .spawn(async move {
+                    match register_with_peer_https(
+                        &ip,
+                        port,
+                        &local_ann,
+                        Duration::from_secs(3),
+                        Duration::from_secs(5),
+                    ) {
+                        Ok(peer) => Ok(peer),
+                        Err(RegisterError::HttpStatus(404 | 405)) => {
+                            probe_peer_info_checked(&ip, port, true, Some(&own_fp))
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.probing_ip = false;
@@ -3724,6 +3737,38 @@ fn run_filepanel(title: &str, default_dir: &Path, folders_only: bool) -> Vec<Pat
         .collect()
 }
 
+fn upsert_peer_into(peers: &mut Vec<PeerDevice>, own_fingerprint: &str, peer: PeerDevice) {
+    if peer.fingerprint.is_empty()
+        || peer.port == 0
+        || peer.fingerprint.eq_ignore_ascii_case(own_fingerprint)
+    {
+        return;
+    }
+    // Reject any plaintext HTTP peer when a live HTTPS peer already exists at the same (ip, port),
+    // regardless of fingerprint, to prevent LAN downgrade/spoofing attacks.
+    if !peer.is_https()
+        && peers
+            .iter()
+            .any(|p| p.ip == peer.ip && p.port == peer.port && p.is_https())
+    {
+        return;
+    }
+    if let Some(existing) = peers.iter_mut().find(|p| {
+        p.ip == peer.ip
+            && p.port == peer.port
+            && p.fingerprint.eq_ignore_ascii_case(&peer.fingerprint)
+    }) {
+        let keep_https = existing.is_https() && !peer.is_https();
+        *existing = peer;
+        if keep_https {
+            existing.protocol = "https".to_string();
+        }
+    } else if peers.len() < MAX_PEERS {
+        peers.push(peer);
+    }
+    peers.sort_by(|a, b| a.alias.cmp(&b.alias));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3740,5 +3785,44 @@ mod tests {
         assert!(!is_valid_panel_output(Path::new("/boot/home/../etc/passwd")));
         assert_eq!(format_folder_display(Path::new("/boot/home/Downloads")), "~/Downloads");
         assert_eq!(truncate_ellipsis("abcdefghij", 6), "abcde…");
+    }
+
+    #[test]
+    fn upsert_peer_rejects_self_and_blocks_http_downgrade_on_same_endpoint() {
+        let own_fp = "A".repeat(64);
+        let mut peers = Vec::new();
+        let make_peer = |alias: &str, fp: &str, proto: &str| PeerDevice {
+            alias: alias.into(),
+            version: "2.1".into(),
+            device_model: "Phone".into(),
+            device_type: "mobile".into(),
+            fingerprint: fp.into(),
+            ip: "192.168.86.42".into(),
+            port: 53317,
+            protocol: proto.into(),
+            last_seen_epoch: 100,
+        };
+
+        // Self fingerprint is never inserted
+        upsert_peer_into(&mut peers, &own_fp, make_peer("RenkuOS", &own_fp, "https"));
+        assert!(peers.is_empty());
+
+        // Legitimate HTTPS peer is inserted
+        let peer_fp = "B".repeat(64);
+        upsert_peer_into(&mut peers, &own_fp, make_peer("iPhone", &peer_fp, "https"));
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].is_https());
+
+        // Plaintext HTTP spoof at same (ip, port) with DIFFERENT fingerprint is rejected
+        let spoof_fp = "C".repeat(64);
+        upsert_peer_into(&mut peers, &own_fp, make_peer("iPhone", &spoof_fp, "http"));
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].fingerprint, peer_fp);
+        assert!(peers[0].is_https());
+
+        // Plaintext HTTP downgrade with SAME fingerprint is also rejected
+        upsert_peer_into(&mut peers, &own_fp, make_peer("iPhone", &peer_fp, "http"));
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].is_https());
     }
 }
