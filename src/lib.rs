@@ -1,0 +1,8 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+#![forbid(unsafe_code)]
+
+pub mod i18n;
+pub mod menus;
+pub mod snippet_editor;

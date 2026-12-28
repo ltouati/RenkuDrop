@@ -1,0 +1,103 @@
+1	english	application/x-vnd.RenkuOS-Drop	0
+Drop	Drop		Drop
+File	Drop		File
+Edit	Drop		Edit
+View	Drop		View
+Add Files…	Drop		Add Files…
+Add Folder…	Drop		Add Folder…
+Clear Queue	Drop		Clear Queue
+Connect by IP…	Drop		Connect by IP…
+Open Downloads Folder	Drop		Open Downloads Folder
+Quit	Drop		Quit
+Cut	Drop		Cut
+Copy	Drop		Copy
+Paste	Drop		Paste
+Select All	Drop		Select All
+Rename Device…	Drop		Rename Device…
+Set Receive PIN…	Drop		Set Receive PIN…
+Send	Drop		Send
+Receive	Drop		Receive
+History	Drop		History
+Ask First	Drop		Ask First
+Quick Save	Drop		Quick Save
+Off	Drop		Off
+Rescan Nearby Devices	Drop		Rescan Nearby Devices
+Clear History	Drop		Clear History
+Rescan	Drop		Rescan
+Enter IP…	Drop		Enter IP…
+FILES TO SEND	Drop		FILES TO SEND
+TEXT SNIPPET	Drop		TEXT SNIPPET
+NEARBY DEVICES	Drop		NEARBY DEVICES
+Type or paste text to send to any nearby device…	Drop		Type or paste text to send to any nearby device…
+No files queued yet	Drop		No files queued yet
+Add files or a folder, or type a text snippet below.	Drop		Add files or a folder, or type a text snippet below.
+Looking for nearby devices…	Drop		Looking for nearby devices…
+Open Drop or LocalSend on your Mac, iPhone, Android, or PC on the same Wi-Fi, or click Enter IP…	Drop		Open Drop or LocalSend on your Mac, iPhone, Android, or PC on the same Wi-Fi, or click Enter IP…
+Send Text	Drop		Send Text
+Send Files	Drop		Send Files
+Send to Device	Drop		Send to Device
+Clear	Drop		Clear
+Cancel	Drop		Cancel
+Accept	Drop		Accept
+Decline	Drop		Decline
+Save	Drop		Save
+Connect	Drop		Connect
+THIS DEVICE	Drop		THIS DEVICE
+Device Name	Drop		Device Name
+Network Address	Drop		Network Address
+Fingerprint	Drop		Fingerprint
+Receive Mode	Drop		Receive Mode
+PIN Protection	Drop		PIN Protection
+Save Folder	Drop		Save Folder
+Disabled	Drop		Disabled
+Enabled	Drop		Enabled
+Change…	Drop		Change…
+Open Folder	Drop		Open Folder
+Copy Fingerprint	Drop		Copy Fingerprint
+Copy Address	Drop		Copy Address
+Copy Text	Drop		Copy Text
+Reveal in Tracker	Drop		Reveal in Tracker
+Remove from Queue	Drop		Remove from Queue
+No transfers yet	Drop		No transfers yet
+Sent and received files or text snippets will appear here.	Drop		Sent and received files or text snippets will appear here.
+Sent	Drop		Sent
+Received	Drop		Received
+Completed	Drop		Completed
+Declined	Drop		Declined
+Canceled	Drop		Canceled
+Failed	Drop		Failed
+Incoming Transfer	Drop		Incoming Transfer
+wants to send you	Drop		wants to send you
+a text message	Drop		a text message
+Enter Recipient PIN	Drop		Enter Recipient PIN
+This device requires a PIN to accept transfers.	Drop		This device requires a PIN to accept transfers.
+Connect by IP	Drop		Connect by IP
+Enter a LocalSend or Drop IP address (e.g. 192.168.1.25 or 192.168.1.25:53317).	Drop		Enter a LocalSend or Drop IP address (e.g. 192.168.1.25 or 192.168.1.25:53317).
+Rename Device	Drop		Rename Device
+Choose how this RenkuOS device appears to nearby devices.	Drop		Choose how this RenkuOS device appears to nearby devices.
+Set Receive PIN	Drop		Set Receive PIN
+Require a PIN before accepting incoming transfers. Leave empty to disable.	Drop		Require a PIN before accepting incoming transfers. Leave empty to disable.
+Listening on	Drop		Listening on
+Receiving paused	Drop		Receiving paused
+Copied to clipboard	Drop		Copied to clipboard
+Transfer complete	Drop		Transfer complete
+Transfer declined	Drop		Transfer declined
+Transfer canceled	Drop		Transfer canceled
+Transfer failed	Drop		Transfer failed
+Device connected	Drop		Device connected
+Could not reach device	Drop		Could not reach device
+Scanning nearby devices…	Drop		Scanning nearby devices…
+device	Drop		device
+devices	Drop		devices
+file	Drop		file
+files	Drop		files
+item	Drop		item
+items	Drop		items
+Desktop	Drop		Desktop
+Phone	Drop		Phone
+Tablet	Drop		Tablet
+Sending…	Drop		Sending…
+Receiving…	Drop		Receiving…
+PIN…	Drop		PIN…
+Device name…	Drop		Device name…
+IP address…	Drop		IP address…

@@ -1,0 +1,3744 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+#![forbid(unsafe_code)]
+
+use renku_drop::i18n::Catalog;
+use renku_drop::menus::{DropCmd, DropMenuState, DropTab, build_drop_menus};
+use renku_drop::snippet_editor::{SnippetBuffer, VisualRow, wrap_line_visual_rows};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    App, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, Window, div, px, rgb, rgba,
+};
+use renku_drop_core::discovery::{
+    DiscoveryConfig, DiscoveryHandle, detect_local_ipv4, start_discovery,
+};
+use renku_drop_core::model::{
+    DropSettings, LOCALSEND_DEFAULT_PORT, LOCALSEND_PROTOCOL_VERSION, LocalSendInfoDto,
+    MAX_HISTORY_ENTRIES, MAX_OFFER_FILES, OutgoingFileItem, PeerDevice, ReceiveMode,
+    TransferDirection, TransferHistoryEntry, TransferOutcome, collect_files_from_path,
+    default_download_dir, format_bytes, format_epoch_short, format_speed,
+    is_regular_file_nofollow, is_unsafe_display_char, load_history, now_epoch_secs,
+    safe_ui_scale, sanitize_alias, sanitize_display_text, sanitize_multiline_text, sanitize_pin,
+    sanitize_received_filename, save_history,
+};
+use renku_drop_core::protocol::{
+    DropServerHandle, IncomingOffer, OfferDecision, SendError, ServerEvent, TransferProgress,
+    probe_peer_info, send_files_to_peer, send_text_to_peer, start_drop_server,
+};
+use renku_drop_core::tls::TlsIdentity;
+use renku_kit::animation::{Motion, RenkuAnimateExt};
+use renku_kit::{
+    DialogAction, DialogSpec, HaikuTheme, MenuBarState, MenuItem, ScrollBarState,
+    menu_dropdown_width, renku_dialog_modal_animated, renku_menu_bar_backdrop,
+    renku_menu_bar_height, renku_menu_bar_interactive, renku_popup_menu_items,
+    renku_vertical_scrollbar,
+};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_CLIPBOARD_PASTE_BYTES: usize = 256 * 1024;
+const PEER_STALE_SECS: u64 = 90;
+const MAX_PEERS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    Queue,
+    Peers,
+    History,
+}
+
+#[derive(Debug, Clone)]
+enum ContextMenuTarget {
+    Snippet,
+    QueueItem(String),
+    Peer(String),
+    HistoryItem(String),
+}
+
+#[derive(Debug, Clone)]
+struct ContextMenuState {
+    x: f32,
+    y: f32,
+    target: ContextMenuTarget,
+}
+
+#[derive(Debug, Clone)]
+enum PendingSendKind {
+    Files(Vec<OutgoingFileItem>),
+    Text(String),
+}
+
+#[derive(Debug)]
+enum ActiveDialog {
+    IncomingOffer {
+        offer: IncomingOffer,
+        received_at: Instant,
+    },
+    EnterPin {
+        peer: PeerDevice,
+        kind: PendingSendKind,
+        pin: String,
+        error: Option<String>,
+    },
+    ConnectIp {
+        input: String,
+        error: Option<String>,
+    },
+    RenameDevice {
+        input: String,
+        error: Option<String>,
+    },
+    ConfigurePin {
+        input: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DropPalette {
+    bg: u32,
+    pane_bg: u32,
+    toolbar_bg: u32,
+    card_bg: u32,
+    surface: u32,
+    input_bg: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    accent_soft: u32,
+    ok: u32,
+    ok_soft: u32,
+    warn: u32,
+    warn_soft: u32,
+    danger: u32,
+    danger_soft: u32,
+}
+
+pub struct DropLaunchConfig {
+    pub settings_dir: PathBuf,
+    pub download_dir_override: Option<PathBuf>,
+    pub port_override: Option<u16>,
+    pub use_https: bool,
+    pub initial_files: Vec<PathBuf>,
+}
+
+pub struct DropView {
+    focus_handle: FocusHandle,
+    theme: HaikuTheme,
+    catalog: Catalog,
+    settings_dir: PathBuf,
+    settings: DropSettings,
+    settings_sig: Option<(SystemTime, u64, u64)>,
+    local_ip: String,
+    fingerprint: String,
+    active_port: u16,
+    server_listening: bool,
+    server_handle: Option<DropServerHandle>,
+    discovery_handle: Option<DiscoveryHandle>,
+    server_rx: mpsc::Receiver<ServerEvent>,
+    peer_rx: mpsc::Receiver<PeerDevice>,
+    send_progress_rx: mpsc::Receiver<TransferProgress>,
+    send_progress_tx: mpsc::Sender<TransferProgress>,
+    tab: DropTab,
+    menu_bar: MenuBarState,
+    context_menu: Option<ContextMenuState>,
+    dialog: Option<ActiveDialog>,
+    peers: Vec<PeerDevice>,
+    queue: Vec<OutgoingFileItem>,
+    history: Vec<TransferHistoryEntry>,
+    snippet: SnippetBuffer,
+    snippet_focused: bool,
+    snippet_selecting: bool,
+    snippet_visual_rows: Vec<VisualRow>,
+    snippet_visual_rev: u64,
+    snippet_visual_cols: usize,
+    snippet_visible_shapes: Vec<(VisualRow, ShapedLine)>,
+    snippet_text_origin_x: f32,
+    snippet_body_origin_y: f32,
+    snippet_row_h: f32,
+    snippet_scroll_row: usize,
+    snippet_follow_cursor: bool,
+    active_progress: Option<TransferProgress>,
+    sending: bool,
+    cancel_send: Arc<AtomicBool>,
+    probing_ip: bool,
+    active_filepanel: bool,
+    status_toast: Option<(String, Instant)>,
+    queue_scroll: ScrollBarState,
+    peers_scroll: ScrollBarState,
+    history_scroll: ScrollBarState,
+    active_drag: Option<(DragTarget, f32)>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Drop for DropView {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.cancel_send.store(true, Ordering::SeqCst);
+        if let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take() {
+            let _ = offer.reply_tx.send(OfferDecision::Decline);
+        }
+        if let Some(h) = self.discovery_handle.take() {
+            h.stop();
+        }
+        if let Some(s) = self.server_handle.take() {
+            s.stop();
+        }
+    }
+}
+
+impl Focusable for DropView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl DropView {
+    pub fn new(
+        theme: HaikuTheme,
+        catalog: Catalog,
+        cfg: DropLaunchConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let mut settings = DropSettings::load_from_dir(&cfg.settings_dir);
+        if let Some(dl) = cfg.download_dir_override {
+            settings.download_dir = dl;
+        }
+        if let Some(p) = cfg.port_override {
+            settings.port = p;
+        }
+        settings = settings.sanitized();
+        let settings_sig = file_change_sig(&cfg.settings_dir.join("settings.json"));
+
+        let history = load_history(&cfg.settings_dir);
+        let identity = TlsIdentity::load_or_generate(&cfg.settings_dir)
+            .or_else(|_| TlsIdentity::generate_ephemeral())
+            .expect("TLS identity generation failed");
+        let fingerprint = identity.fingerprint.clone();
+        let local_ip = detect_local_ipv4();
+
+        let (server_tx, server_rx) = mpsc::sync_channel::<ServerEvent>(256);
+        let (peer_tx, peer_rx) = mpsc::sync_channel::<PeerDevice>(256);
+        let (send_progress_tx, send_progress_rx) = mpsc::channel::<TransferProgress>();
+
+        let desired_port = settings.port;
+        let bind_primary = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), desired_port);
+        let server_res = start_drop_server(
+            bind_primary,
+            identity.clone(),
+            settings.clone(),
+            cfg.use_https,
+            server_tx.clone(),
+        )
+        .or_else(|_| {
+            start_drop_server(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                identity,
+                settings.clone(),
+                cfg.use_https,
+                server_tx,
+            )
+        });
+
+        let (server_handle, active_port, server_listening) = match server_res {
+            Ok(h) => {
+                let p = h.local_addr.port();
+                (Some(h), p, true)
+            }
+            Err(_) => (None, desired_port, false),
+        };
+
+        let discovery_handle = Some(start_discovery(
+            DiscoveryConfig {
+                alias: settings.alias.clone(),
+                fingerprint: fingerprint.clone(),
+                multicast_port: LOCALSEND_DEFAULT_PORT,
+                server_port: active_port,
+                protocol: if cfg.use_https { "https" } else { "http" }.to_string(),
+            },
+            peer_tx,
+        ));
+
+        let mut queue = Vec::new();
+        for path in cfg.initial_files {
+            if let Ok(items) = collect_files_from_path(&path) {
+                for it in items {
+                    if queue.len() < MAX_OFFER_FILES {
+                        queue.push(it);
+                    }
+                }
+            }
+        }
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_poll = Arc::clone(&shutdown);
+        cx.spawn(async move |this, cx| {
+            while !shutdown_poll.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                if shutdown_poll.load(Ordering::Relaxed) {
+                    break;
+                }
+                let ok = this.update(cx, |view, cx| {
+                    if view.poll_events(cx) {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            focus_handle,
+            theme,
+            catalog,
+            settings_dir: cfg.settings_dir,
+            settings,
+            settings_sig,
+            local_ip,
+            fingerprint,
+            active_port,
+            server_listening,
+            server_handle,
+            discovery_handle,
+            server_rx,
+            peer_rx,
+            send_progress_rx,
+            send_progress_tx,
+            tab: DropTab::Send,
+            menu_bar: MenuBarState::new(Vec::new()),
+            context_menu: None,
+            dialog: None,
+            peers: Vec::new(),
+            queue,
+            history,
+            snippet: SnippetBuffer::new(""),
+            snippet_focused: false,
+            snippet_selecting: false,
+            snippet_visual_rows: Vec::new(),
+            snippet_visual_rev: 0,
+            snippet_visual_cols: 0,
+            snippet_visible_shapes: Vec::new(),
+            snippet_text_origin_x: 0.0,
+            snippet_body_origin_y: 0.0,
+            snippet_row_h: 20.0,
+            snippet_scroll_row: 0,
+            snippet_follow_cursor: true,
+            active_progress: None,
+            sending: false,
+            cancel_send: Arc::new(AtomicBool::new(false)),
+            probing_ip: false,
+            active_filepanel: false,
+            status_toast: None,
+            queue_scroll: ScrollBarState::new(),
+            peers_scroll: ScrollBarState::new(),
+            history_scroll: ScrollBarState::new(),
+            active_drag: None,
+            shutdown,
+        }
+    }
+
+    fn ui_scale(&self) -> f32 {
+        safe_ui_scale(self.theme.plain_font_size)
+    }
+
+    fn colors(&self) -> DropPalette {
+        if self.theme.is_dark() {
+            DropPalette {
+                bg: 0x181B20,
+                pane_bg: 0x1E2229,
+                toolbar_bg: 0x22262E,
+                card_bg: 0x252A33,
+                surface: 0x2C323D,
+                input_bg: 0x13161B,
+                border: 0x343B47,
+                text: 0xEEF2F7,
+                muted: 0x99A3B2,
+                accent: 0x3B82F6,
+                accent_soft: 0x1C2E4A,
+                ok: 0x34C77B,
+                ok_soft: 0x183828,
+                warn: 0xE89B35,
+                warn_soft: 0x3B2B14,
+                danger: 0xE0525E,
+                danger_soft: 0x3B1E23,
+            }
+        } else {
+            DropPalette {
+                bg: 0xF5F7FA,
+                pane_bg: 0xFFFFFF,
+                toolbar_bg: 0xF1F3F7,
+                card_bg: 0xFFFFFF,
+                surface: 0xEAEEF5,
+                input_bg: 0xFFFFFF,
+                border: 0xD8DEE8,
+                text: 0x1B1F24,
+                muted: 0x5B6472,
+                accent: 0x2563EB,
+                accent_soft: 0xE5EEFF,
+                ok: 0x1D8F52,
+                ok_soft: 0xE2F6EB,
+                warn: 0xC67610,
+                warn_soft: 0xFEF1DD,
+                danger: 0xC93644,
+                danger_soft: 0xFCE8EA,
+            }
+        }
+    }
+
+    fn clear_transient_state(&mut self) {
+        self.menu_bar.close();
+        self.context_menu = None;
+        self.snippet_selecting = false;
+        if self.active_drag.take().is_some() {
+            self.queue_scroll.end_drag();
+            self.peers_scroll.end_drag();
+            self.history_scroll.end_drag();
+        }
+    }
+
+    fn set_toast(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.status_toast = Some((sanitize_display_text(&msg), Instant::now()));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(4))
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn local_info(&self) -> LocalSendInfoDto {
+        LocalSendInfoDto {
+            alias: self.settings.alias.clone(),
+            version: LOCALSEND_PROTOCOL_VERSION.to_string(),
+            device_model: Some("RenkuOS".to_string()),
+            device_type: Some("desktop".to_string()),
+            fingerprint: self.fingerprint.clone(),
+            download: false,
+        }
+    }
+
+    fn short_local_fingerprint(&self) -> String {
+        let p: String = self.fingerprint.chars().take(8).collect();
+        if p.len() == 8 {
+            format!("{}-{}", &p[0..4], &p[4..8])
+        } else {
+            p
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        let _ = self.settings.save_to_dir(&self.settings_dir);
+        self.settings_sig = file_change_sig(&self.settings_dir.join("settings.json"));
+        if let Some(ref srv) = self.server_handle {
+            srv.update_settings(self.settings.clone());
+        }
+        if let Some(ref disc) = self.discovery_handle {
+            disc.update_alias(self.settings.alias.clone());
+        }
+    }
+
+    fn record_history(&mut self, entry: TransferHistoryEntry) {
+        self.history.insert(0, entry);
+        self.history.truncate(MAX_HISTORY_ENTRIES);
+        let _ = save_history(&self.settings_dir, &self.history);
+    }
+
+    fn upsert_peer(&mut self, peer: PeerDevice) {
+        if peer.fingerprint.is_empty() || peer.port == 0 {
+            return;
+        }
+        if let Some(existing) = self.peers.iter_mut().find(|p| {
+            p.ip == peer.ip
+                && p.port == peer.port
+                && p.fingerprint.eq_ignore_ascii_case(&peer.fingerprint)
+        }) {
+            // Never silently downgrade an HTTPS peer to plaintext HTTP
+            let keep_https = existing.is_https() && !peer.is_https();
+            *existing = peer;
+            if keep_https {
+                existing.protocol = "https".to_string();
+            }
+        } else if self.peers.len() < MAX_PEERS {
+            self.peers.push(peer);
+        }
+        self.peers.sort_by(|a, b| a.alias.cmp(&b.alias));
+    }
+
+    fn poll_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut dirty = false;
+
+        // Sync live settings changes made by Control Center renku-drop-widget!
+        let cur_sig = file_change_sig(&self.settings_dir.join("settings.json"));
+        if cur_sig.is_some() && cur_sig != self.settings_sig {
+            self.settings_sig = cur_sig;
+            let reloaded = DropSettings::load_from_dir(&self.settings_dir);
+            if reloaded.receive_mode != self.settings.receive_mode
+                || reloaded.alias != self.settings.alias
+                || reloaded.pin != self.settings.pin
+            {
+                self.settings.receive_mode = reloaded.receive_mode;
+                self.settings.alias = reloaded.alias;
+                self.settings.pin = reloaded.pin;
+                if let Some(ref srv) = self.server_handle {
+                    srv.update_settings(self.settings.clone());
+                }
+                if let Some(ref disc) = self.discovery_handle {
+                    disc.update_alias(self.settings.alias.clone());
+                }
+                dirty = true;
+            }
+        }
+
+        while let Ok(peer) = self.peer_rx.try_recv() {
+            self.upsert_peer(peer);
+            dirty = true;
+        }
+
+        while let Ok(ev) = self.server_rx.try_recv() {
+            dirty = true;
+            match ev {
+                ServerEvent::PeerRegistered(p) => self.upsert_peer(p),
+                ServerEvent::IncomingOffer(offer) => {
+                    if self.dialog.is_none() {
+                        self.clear_transient_state();
+                        self.dialog = Some(ActiveDialog::IncomingOffer {
+                            offer,
+                            received_at: Instant::now(),
+                        });
+                    } else {
+                        let _ = offer.reply_tx.send(OfferDecision::Decline);
+                    }
+                }
+                ServerEvent::Progress(prog) => {
+                    self.active_progress = Some(prog);
+                }
+                ServerEvent::ClearProgress(sid) => {
+                    if self
+                        .active_progress
+                        .as_ref()
+                        .is_some_and(|p| p.session_id == sid)
+                    {
+                        self.active_progress = None;
+                    }
+                }
+                ServerEvent::Completed(entry) => {
+                    self.active_progress = None;
+                    if let Some(ActiveDialog::IncomingOffer { received_at, .. }) = &self.dialog
+                        && received_at.elapsed() >= Duration::from_secs(59)
+                    {
+                        self.dialog = None;
+                    }
+                    let msg = match entry.outcome {
+                        TransferOutcome::Completed => self.catalog.tr("Transfer complete").to_string(),
+                        TransferOutcome::Declined => self.catalog.tr("Transfer declined").to_string(),
+                        TransferOutcome::Canceled => self.catalog.tr("Transfer canceled").to_string(),
+                        TransferOutcome::Failed => self.catalog.tr("Transfer failed").to_string(),
+                    };
+                    self.record_history(entry);
+                    self.set_toast(msg, cx);
+                }
+                ServerEvent::StatusNote(note) => {
+                    self.set_toast(note, cx);
+                }
+            }
+        }
+
+        while let Ok(prog) = self.send_progress_rx.try_recv() {
+            self.active_progress = Some(prog);
+            dirty = true;
+        }
+
+        // Expire stale multicast peers
+        let now = now_epoch_secs();
+        let before = self.peers.len();
+        self.peers
+            .retain(|p| now.saturating_sub(p.last_seen_epoch) <= PEER_STALE_SECS);
+        if self.peers.len() != before {
+            dirty = true;
+        }
+
+        if let Some(ActiveDialog::IncomingOffer { received_at, .. }) = &self.dialog
+            && received_at.elapsed() >= Duration::from_secs(60)
+        {
+            if let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take() {
+                let _ = offer.reply_tx.send(OfferDecision::Decline);
+            }
+            dirty = true;
+        }
+
+        if let Some((_, ts)) = &self.status_toast
+            && ts.elapsed() > Duration::from_secs(4)
+        {
+            self.status_toast = None;
+            dirty = true;
+        }
+
+        dirty
+    }
+
+    fn open_context_menu(&mut self, pos_x: f32, pos_y: f32, target: ContextMenuTarget) {
+        if !pos_x.is_finite() || !pos_y.is_finite() {
+            return;
+        }
+        self.clear_transient_state();
+        self.context_menu = Some(ContextMenuState {
+            x: pos_x,
+            y: pos_y,
+            target,
+        });
+    }
+
+    fn open_filepanel_add(&mut self, folders: bool, cx: &mut Context<Self>) {
+        if self.active_filepanel {
+            return;
+        }
+        self.active_filepanel = true;
+        let title = self
+            .catalog
+            .tr(if folders { "Add Folder…" } else { "Add Files…" })
+            .to_string();
+        let start_dir = self.settings.download_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let paths = cx
+                .background_executor()
+                .spawn(async move { run_filepanel(&title, &start_dir, folders) })
+                .await;
+            let mut collected = Vec::new();
+            for p in paths {
+                if let Ok(items) = collect_files_from_path(&p) {
+                    collected.extend(items);
+                }
+            }
+            let _ = this.update(cx, |view, cx| {
+                view.active_filepanel = false;
+                for it in collected {
+                    if view.queue.len() >= MAX_OFFER_FILES {
+                        break;
+                    }
+                    if !view.queue.iter().any(|q| q.path == it.path) {
+                        view.queue.push(it);
+                    }
+                }
+                view.tab = DropTab::Send;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_send_to_peer(&mut self, peer: PeerDevice, pin: Option<String>, cx: &mut Context<Self>) {
+        if self.sending {
+            return;
+        }
+        let kind = if !self.queue.is_empty() {
+            PendingSendKind::Files(self.queue.clone())
+        } else if !self.snippet.text().trim().is_empty() {
+            PendingSendKind::Text(self.snippet.text())
+        } else {
+            return;
+        };
+        self.start_send_kind(peer, kind, pin, cx);
+    }
+
+    fn start_send_kind(
+        &mut self,
+        peer: PeerDevice,
+        kind: PendingSendKind,
+        pin: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sending {
+            return;
+        }
+        if !peer.is_https() && pin.is_some() {
+            self.set_toast(self.catalog.tr("Transfer failed").to_string(), cx);
+            cx.notify();
+            return;
+        }
+        self.sending = true;
+        self.cancel_send.store(false, Ordering::SeqCst);
+        let cancel = Arc::clone(&self.cancel_send);
+        let local_info = self.local_info();
+        let prog_tx = self.send_progress_tx.clone();
+        let peer_clone = peer.clone();
+        let kind_clone = kind.clone();
+        let ok_msg = self.catalog.tr("Transfer complete").to_string();
+        let declined_msg = self.catalog.tr("Transfer declined").to_string();
+        let canceled_msg = self.catalog.tr("Transfer canceled").to_string();
+        let fail_prefix = self.catalog.tr("Transfer failed").to_string();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    match &kind_clone {
+                        PendingSendKind::Files(items) => send_files_to_peer(
+                            &peer_clone,
+                            &local_info,
+                            items,
+                            pin.as_deref(),
+                            &cancel,
+                            Some(&prog_tx),
+                        ),
+                        PendingSendKind::Text(txt) => {
+                            send_text_to_peer(&peer_clone, &local_info, txt, pin.as_deref())
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.sending = false;
+                view.active_progress = None;
+                match res {
+                    Ok(entry) => {
+                        view.record_history(entry);
+                        view.set_toast(ok_msg, cx);
+                    }
+                    Err(SendError::PinRequired) => {
+                        if !matches!(view.dialog, Some(ActiveDialog::IncomingOffer { .. })) {
+                            view.clear_transient_state();
+                            view.dialog = Some(ActiveDialog::EnterPin {
+                                peer,
+                                kind,
+                                pin: String::new(),
+                                error: None,
+                            });
+                        } else {
+                            view.set_toast(
+                                view.catalog.tr("Enter Recipient PIN").to_string(),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(SendError::Declined) => {
+                        view.set_toast(declined_msg, cx);
+                    }
+                    Err(SendError::Canceled) => {
+                        view.set_toast(canceled_msg, cx);
+                    }
+                    Err(SendError::Protocol(e)) => {
+                        view.set_toast(format!("{fail_prefix}: {e}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn connect_by_ip(&mut self, raw: &str, cx: &mut Context<Self>) {
+        if self.probing_ip {
+            return;
+        }
+        let trimmed = raw.trim();
+        let (ip, port) = if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some((host, after)) = rest.split_once(']') {
+                if let Some(p_str) = after.strip_prefix(':') {
+                    match p_str.parse::<u16>() {
+                        Ok(n) if n > 0 => (host.to_string(), n),
+                        _ => {
+                            if let Some(ActiveDialog::ConnectIp { error, .. }) = &mut self.dialog {
+                                *error = Some(self.catalog.tr("Could not reach device").to_string());
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    (host.to_string(), LOCALSEND_DEFAULT_PORT)
+                }
+            } else {
+                if let Some(ActiveDialog::ConnectIp { error, .. }) = &mut self.dialog {
+                    *error = Some(self.catalog.tr("Could not reach device").to_string());
+                }
+                return;
+            }
+        } else if trimmed.matches(':').count() == 1 {
+            let (h, p) = trimmed.rsplit_once(':').unwrap();
+            match p.parse::<u16>() {
+                Ok(n) if n > 0 => (h.trim().to_string(), n),
+                _ => {
+                    if let Some(ActiveDialog::ConnectIp { error, .. }) = &mut self.dialog {
+                        *error = Some(self.catalog.tr("Could not reach device").to_string());
+                    }
+                    return;
+                }
+            }
+        } else {
+            (trimmed.to_string(), LOCALSEND_DEFAULT_PORT)
+        };
+        if ip.parse::<IpAddr>().is_err() {
+            if let Some(ActiveDialog::ConnectIp { error, .. }) = &mut self.dialog {
+                *error = Some(self.catalog.tr("Could not reach device").to_string());
+            }
+            return;
+        }
+
+        self.probing_ip = true;
+        let ok_msg = self.catalog.tr("Device connected").to_string();
+        let fail_msg = self.catalog.tr("Could not reach device").to_string();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { probe_peer_info(&ip, port, true) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.probing_ip = false;
+                match res {
+                    Ok(peer) => {
+                        if matches!(view.dialog, Some(ActiveDialog::ConnectIp { .. })) {
+                            view.dialog = None;
+                        }
+                        view.upsert_peer(peer);
+                        view.tab = DropTab::Send;
+                        view.set_toast(ok_msg, cx);
+                    }
+                    Err(e) => {
+                        if let Some(ActiveDialog::ConnectIp { error, .. }) = &mut view.dialog {
+                            *error = Some(format!("{fail_msg}: {e}"));
+                        } else {
+                            view.set_toast(format!("{fail_msg}: {e}"), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_cmd(&mut self, cmd: DropCmd, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_bar.close();
+        self.context_menu = None;
+        match cmd {
+            DropCmd::AddFiles => self.open_filepanel_add(false, cx),
+            DropCmd::AddFolder => self.open_filepanel_add(true, cx),
+            DropCmd::ClearQueue => {
+                self.queue.clear();
+                self.queue_scroll.offset = 0;
+            }
+            DropCmd::ConnectByIp => {
+                self.clear_transient_state();
+                self.dialog = Some(ActiveDialog::ConnectIp {
+                    input: String::new(),
+                    error: None,
+                });
+            }
+            DropCmd::OpenDownloads => {
+                open_in_tracker(&self.settings.download_dir);
+            }
+            DropCmd::Quit => {
+                self.shutdown.store(true, Ordering::SeqCst);
+                self.cancel_send.store(true, Ordering::SeqCst);
+                window.remove_window();
+            }
+            DropCmd::Cut => {
+                if self.tab == DropTab::Send
+                    && let Some(txt) = self.snippet.cut_selection()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(sanitize_multiline_text(&txt)));
+                    self.set_toast(self.catalog.tr("Copied to clipboard").to_string(), cx);
+                }
+            }
+            DropCmd::Copy => {
+                if self.tab == DropTab::Send {
+                    let payload = self
+                        .snippet
+                        .selected_text()
+                        .unwrap_or_else(|| self.snippet.text());
+                    if !payload.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(sanitize_multiline_text(
+                            &payload,
+                        )));
+                        self.set_toast(self.catalog.tr("Copied to clipboard").to_string(), cx);
+                    }
+                } else if self.tab == DropTab::Receive {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.fingerprint.clone()));
+                    self.set_toast(self.catalog.tr("Copied to clipboard").to_string(), cx);
+                }
+            }
+            DropCmd::Paste => {
+                if self.tab == DropTab::Send
+                    && let Some(item) = cx.read_from_clipboard()
+                    && let Some(txt) = item.text()
+                    && txt.len() <= MAX_CLIPBOARD_PASTE_BYTES
+                {
+                    let clean = sanitize_multiline_text(&txt);
+                    self.snippet_focused = true;
+                    let _ = self.snippet.insert_str(&clean);
+                }
+            }
+            DropCmd::SelectAll => {
+                if self.tab == DropTab::Send {
+                    self.snippet_focused = true;
+                    self.snippet.select_all();
+                }
+            }
+            DropCmd::SetTab(t) => {
+                if self.tab != t {
+                    self.clear_transient_state();
+                    self.tab = t;
+                    if t != DropTab::Send {
+                        self.snippet_focused = false;
+                    }
+                }
+            }
+            DropCmd::SetReceiveMode(mode) => {
+                self.settings.receive_mode = mode;
+                self.persist_settings();
+            }
+            DropCmd::ConfigurePin => {
+                self.clear_transient_state();
+                self.dialog = Some(ActiveDialog::ConfigurePin {
+                    input: self.settings.pin.clone().unwrap_or_default(),
+                });
+            }
+            DropCmd::RenameDevice => {
+                self.clear_transient_state();
+                self.dialog = Some(ActiveDialog::RenameDevice {
+                    input: self.settings.alias.clone(),
+                    error: None,
+                });
+            }
+            DropCmd::RescanDevices => {
+                if let Some(ref d) = self.discovery_handle {
+                    d.announce_now();
+                }
+                self.set_toast(self.catalog.tr("Scanning nearby devices…").to_string(), cx);
+            }
+            DropCmd::ClearHistory => {
+                self.history.clear();
+                self.history_scroll.offset = 0;
+                let _ = save_history(&self.settings_dir, &self.history);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key_lower = event.keystroke.key.to_ascii_lowercase();
+        let key = key_lower.as_str();
+        let mods = event.keystroke.modifiers;
+        let cmd_mod = mods.alt || mods.control || mods.platform;
+
+        // 1. Active modal dialog captures keyboard
+        if self.dialog.is_some() {
+            if key == "escape" {
+                if let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take() {
+                    let _ = offer.reply_tx.send(OfferDecision::Decline);
+                } else {
+                    self.dialog = None;
+                }
+                cx.notify();
+                return;
+            }
+            if key == "enter" || key == "return" {
+                self.confirm_active_dialog(cx);
+                cx.notify();
+                return;
+            }
+            let paste_single_line = |target: &mut String, max_len: usize, cx: &mut Context<Self>| {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(txt) = item.text()
+                    && txt.len() <= 256
+                {
+                    let rem = max_len.saturating_sub(target.chars().count());
+                    for ch in sanitize_display_text(&txt).chars().take(rem) {
+                        target.push(ch);
+                    }
+                }
+            };
+            match self.dialog.as_mut() {
+                Some(ActiveDialog::EnterPin { pin, error, .. }) => {
+                    if cmd_mod && key == "v" {
+                        paste_single_line(pin, 16, cx);
+                        *error = None;
+                    } else if key == "backspace" {
+                        pin.pop();
+                        *error = None;
+                    } else if !cmd_mod && let Some(ref kc) = event.keystroke.key_char {
+                        for ch in kc.chars() {
+                            if !is_unsafe_display_char(ch) && pin.chars().count() < 16 {
+                                pin.push(ch);
+                                *error = None;
+                            }
+                        }
+                    }
+                }
+                Some(ActiveDialog::ConnectIp { input, error }) => {
+                    if cmd_mod && key == "v" {
+                        paste_single_line(input, 64, cx);
+                        *error = None;
+                    } else if key == "backspace" {
+                        input.pop();
+                        *error = None;
+                    } else if !cmd_mod && let Some(ref kc) = event.keystroke.key_char {
+                        for ch in kc.chars() {
+                            if !is_unsafe_display_char(ch) && input.chars().count() < 64 {
+                                input.push(ch);
+                                *error = None;
+                            }
+                        }
+                    }
+                }
+                Some(ActiveDialog::RenameDevice { input, error }) => {
+                    if cmd_mod && key == "v" {
+                        paste_single_line(input, 48, cx);
+                        *error = None;
+                    } else if key == "backspace" {
+                        input.pop();
+                        *error = None;
+                    } else if !cmd_mod && let Some(ref kc) = event.keystroke.key_char {
+                        for ch in kc.chars() {
+                            if !is_unsafe_display_char(ch) && input.chars().count() < 48 {
+                                input.push(ch);
+                                *error = None;
+                            }
+                        }
+                    }
+                }
+                Some(ActiveDialog::ConfigurePin { input }) => {
+                    if cmd_mod && key == "v" {
+                        paste_single_line(input, 16, cx);
+                    } else if key == "backspace" {
+                        input.pop();
+                    } else if !cmd_mod && let Some(ref kc) = event.keystroke.key_char {
+                        for ch in kc.chars() {
+                            if !is_unsafe_display_char(ch) && input.chars().count() < 16 {
+                                input.push(ch);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // 2. Escape closes menus or clears snippet selection
+        if key == "escape" {
+            if self.context_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.menu_bar.open_menu.is_some() {
+                self.menu_bar.close();
+                cx.notify();
+                return;
+            }
+            if self.snippet.has_selection() {
+                self.snippet.clear_selection();
+                cx.notify();
+                return;
+            }
+            self.snippet_focused = false;
+            cx.notify();
+            return;
+        }
+
+        // 3. Global shortcuts
+        if cmd_mod {
+            let cmd = match (key, mods.shift) {
+                ("o", false) => Some(DropCmd::AddFiles),
+                ("o", true) => Some(DropCmd::AddFolder),
+                ("k", false) => Some(DropCmd::ConnectByIp),
+                ("d", false) => Some(DropCmd::OpenDownloads),
+                ("q", false) => Some(DropCmd::Quit),
+                ("x", false) => Some(DropCmd::Cut),
+                ("c", false) => Some(DropCmd::Copy),
+                ("v", false) => Some(DropCmd::Paste),
+                ("a", false) => Some(DropCmd::SelectAll),
+                ("1", false) => Some(DropCmd::SetTab(DropTab::Send)),
+                ("2", false) => Some(DropCmd::SetTab(DropTab::Receive)),
+                ("3", false) => Some(DropCmd::SetTab(DropTab::History)),
+                ("r", false) => Some(DropCmd::RescanDevices),
+                _ => None,
+            };
+            if let Some(c) = cmd {
+                self.dispatch_cmd(c, window, cx);
+                return;
+            }
+        }
+
+        // 4. Zero-reflow Text Snippet editor keys when Send tab is active
+        if self.tab == DropTab::Send && self.snippet_focused {
+            self.context_menu = None;
+            self.snippet_follow_cursor = true;
+            let ext = mods.shift;
+            match key {
+                "left" => self.snippet.move_left_ext(ext),
+                "right" => self.snippet.move_right_ext(ext),
+                "up" => self.snippet.move_up_ext(ext),
+                "down" => self.snippet.move_down_ext(ext),
+                "home" => self.snippet.move_home_ext(ext),
+                "end" => self.snippet.move_end_ext(ext),
+                "enter" | "return" => {
+                    let _ = self.snippet.insert_newline();
+                }
+                "backspace" => {
+                    let _ = self.snippet.backspace();
+                }
+                "delete" => {
+                    let _ = self.snippet.delete_forward();
+                }
+                _ if !cmd_mod => {
+                    if let Some(ref kc) = event.keystroke.key_char {
+                        let clean: String = kc
+                            .chars()
+                            .filter(|&c| !is_unsafe_display_char(c))
+                            .collect();
+                        if !clean.is_empty() {
+                            let _ = self.snippet.insert_str(&clean);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+        }
+    }
+
+    fn confirm_active_dialog(&mut self, cx: &mut Context<Self>) {
+        match self.dialog.take() {
+            Some(ActiveDialog::IncomingOffer { offer, .. }) => {
+                let _ = offer.reply_tx.send(OfferDecision::Accept);
+            }
+            Some(ActiveDialog::EnterPin { peer, kind, pin, .. }) => {
+                let clean = sanitize_pin(&pin);
+                self.start_send_kind(peer, kind, clean, cx);
+            }
+            Some(ActiveDialog::ConnectIp { input, error }) => {
+                self.dialog = Some(ActiveDialog::ConnectIp {
+                    input: input.clone(),
+                    error,
+                });
+                self.connect_by_ip(&input, cx);
+            }
+            Some(ActiveDialog::RenameDevice { input, .. }) => {
+                let clean = sanitize_alias(&input);
+                if clean.is_empty() {
+                    self.dialog = Some(ActiveDialog::RenameDevice {
+                        input,
+                        error: Some(self.catalog.tr("Device name…").to_string()),
+                    });
+                } else {
+                    self.settings.alias = clean;
+                    self.persist_settings();
+                }
+            }
+            Some(ActiveDialog::ConfigurePin { input }) => {
+                self.settings.pin = sanitize_pin(&input);
+                self.persist_settings();
+            }
+            None => {}
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            let mut changed = false;
+            if self.snippet_selecting {
+                self.snippet_selecting = false;
+                changed = true;
+            }
+            if self.active_drag.take().is_some() {
+                self.queue_scroll.end_drag();
+                self.peers_scroll.end_drag();
+                self.history_scroll.end_drag();
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        if let Some((target, track_h)) = self.active_drag {
+            let y = f32::from(event.position.y);
+            if !y.is_finite() || track_h <= 1.0 {
+                return;
+            }
+            let sb = match target {
+                DragTarget::Queue => &mut self.queue_scroll,
+                DragTarget::Peers => &mut self.peers_scroll,
+                DragTarget::History => &mut self.history_scroll,
+            };
+            sb.drag_to(y, track_h);
+            cx.notify();
+            return;
+        }
+        if self.snippet_selecting
+            && self.tab == DropTab::Send
+            && self.context_menu.is_none()
+            && self.dialog.is_none()
+            && !self.snippet_visible_shapes.is_empty()
+        {
+            let y = f32::from(event.position.y);
+            let x = f32::from(event.position.x);
+            if y.is_finite() && x.is_finite() && self.snippet_row_h > 1.0 {
+                let rel_y = (y - self.snippet_body_origin_y).max(0.0);
+                let row_idx = ((rel_y / self.snippet_row_h).floor() as usize)
+                    .min(self.snippet_visible_shapes.len() - 1);
+                let (ref vr, ref shaped) = self.snippet_visible_shapes[row_idx];
+                let lx = (x - self.snippet_text_origin_x).max(0.0);
+                let bi = shaped.closest_index_for_x(px(lx));
+                let col = vr.col_for_display_byte(bi);
+                self.snippet.set_cursor_ext(vr.line_idx, col, true);
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.snippet_selecting {
+            self.snippet_selecting = false;
+            changed = true;
+        }
+        if self.active_drag.take().is_some() {
+            self.queue_scroll.end_drag();
+            self.peers_scroll.end_drag();
+            self.history_scroll.end_drag();
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn scroll_state_mut(&mut self, target: DragTarget) -> &mut ScrollBarState {
+        match target {
+            DragTarget::Queue => &mut self.queue_scroll,
+            DragTarget::Peers => &mut self.peers_scroll,
+            DragTarget::History => &mut self.history_scroll,
+        }
+    }
+
+    fn build_pane_scrollbar(
+        &self,
+        target: DragTarget,
+        state: &ScrollBarState,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let m = self.theme.metrics();
+        let arrow_count = if self.theme.double_arrows { 4.0 } else { 2.0 };
+        let track_h = (height - arrow_count * m.scrollbar_breadth).max(m.min_knob_size);
+        let (_, _, travel_px) =
+            state.thumb_geometry(track_h, self.theme.proportional_scrollbar, m.min_knob_size);
+        let e_step = cx.entity().clone();
+        let e_page = cx.entity().clone();
+        let e_thumb = cx.entity().clone();
+        renku_vertical_scrollbar(
+            &self.theme,
+            state,
+            height,
+            move |delta, _win, cx| {
+                e_step.update(cx, |this, cx| {
+                    this.scroll_state_mut(target).scroll_by(delta);
+                    cx.notify();
+                });
+            },
+            move |delta, _win, cx| {
+                e_page.update(cx, |this, cx| {
+                    this.scroll_state_mut(target).scroll_by(delta);
+                    cx.notify();
+                });
+            },
+            move |ev, _win, cx| {
+                let y = f32::from(ev.position.y);
+                e_thumb.update(cx, |this, cx| {
+                    this.scroll_state_mut(target).begin_drag(y);
+                    this.active_drag = Some((target, travel_px.max(1.0)));
+                    cx.notify();
+                });
+            },
+        )
+    }
+
+    fn ensure_snippet_visual_rows(&mut self, wrap_cols: usize) {
+        if self.snippet_visual_rev != self.snippet.rev || self.snippet_visual_cols != wrap_cols {
+            let mut rows = Vec::with_capacity(self.snippet.lines.len());
+            for (li, line) in self.snippet.lines.iter().enumerate() {
+                rows.extend(wrap_line_visual_rows(li, line, wrap_cols));
+            }
+            if rows.is_empty() {
+                rows.extend(wrap_line_visual_rows(0, "", wrap_cols));
+            }
+            self.snippet_visual_rows = rows;
+            self.snippet_visual_rev = self.snippet.rev;
+            self.snippet_visual_cols = wrap_cols;
+        }
+    }
+
+    fn snippet_cursor_visual_row_index(&self) -> Option<usize> {
+        let mut fallback = None;
+        for (i, vr) in self.snippet_visual_rows.iter().enumerate() {
+            if vr.line_idx == self.snippet.cursor_line {
+                fallback = Some(i);
+                let is_last_of_line = self
+                    .snippet_visual_rows
+                    .get(i + 1)
+                    .is_none_or(|nxt| nxt.line_idx != vr.line_idx);
+                if self.snippet.cursor_col >= vr.start_char
+                    && (self.snippet.cursor_col < vr.end_char
+                        || (self.snippet.cursor_col == vr.end_char && is_last_of_line))
+                {
+                    return Some(i);
+                }
+            }
+        }
+        fallback
+    }
+}
+
+impl Render for DropView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
+
+        let pal = self.colors();
+        let s = self.ui_scale();
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width).max(640.0);
+        let vp_h = f32::from(vp.height).max(460.0);
+
+        let menu_bar_h = renku_menu_bar_height(&self.theme);
+        let top_bar_h = (46.0 * s).round();
+        let progress_h = if self.active_progress.is_some() {
+            (46.0 * s).round()
+        } else {
+            0.0
+        };
+        let status_bar_h = (26.0 * s).round();
+        let body_h = (vp_h - menu_bar_h - top_bar_h - progress_h - status_bar_h).max(200.0);
+
+        let menu_spec = build_drop_menus(
+            &self.catalog,
+            &DropMenuState {
+                tab: self.tab,
+                receive_mode: self.settings.receive_mode,
+                has_queue: !self.queue.is_empty(),
+                has_history: !self.history.is_empty(),
+                has_snippet_selection: self.snippet.has_selection(),
+                can_copy: (self.tab == DropTab::Send && !self.snippet.is_empty())
+                    || self.tab == DropTab::Receive,
+            },
+        );
+        self.menu_bar.menus = menu_spec.menus;
+        let item_cmds = menu_spec.item_cmds;
+        let menu_open = self.menu_bar.open_menu.is_some();
+
+        let ent_toggle = cx.entity().clone();
+        let ent_hover = cx.entity().clone();
+        let ent_sel = cx.entity().clone();
+        let menu_bar_el = renku_menu_bar_interactive(
+            &self.theme,
+            &self.menu_bar,
+            move |idx, _ev, _win, cx| {
+                ent_toggle.update(cx, |this, cx| {
+                    this.context_menu = None;
+                    this.menu_bar.toggle(idx);
+                    cx.notify();
+                });
+            },
+            move |idx, _win, cx| {
+                ent_hover.update(cx, |this, cx| {
+                    if this.menu_bar.open_menu != Some(idx) {
+                        this.menu_bar.hover_switch(idx);
+                        cx.notify();
+                    }
+                });
+            },
+            move |m_idx, i_idx, _ev, win, cx| {
+                let cmd = item_cmds
+                    .get(m_idx)
+                    .and_then(|v| v.get(i_idx))
+                    .and_then(|c| c.clone());
+                ent_sel.update(cx, |this, cx| {
+                    if let Some(c) = cmd {
+                        this.dispatch_cmd(c, win, cx);
+                    } else {
+                        this.menu_bar.close();
+                        cx.notify();
+                    }
+                });
+            },
+        );
+
+        let top_bar_el = self.render_top_bar(pal, s, top_bar_h, cx);
+        let body_y = menu_bar_h + top_bar_h;
+        let body_el = match self.tab {
+            DropTab::Send => self
+                .render_send_tab(pal, s, vp_w, body_y, body_h, window, cx)
+                .into_any_element(),
+            DropTab::Receive => self
+                .render_receive_tab(pal, s, body_h, cx)
+                .into_any_element(),
+            DropTab::History => self
+                .render_history_tab(pal, s, body_h, cx)
+                .into_any_element(),
+        };
+        let progress_el = self.render_progress_banner(pal, s, progress_h, cx);
+        let status_bar_el = self.render_status_bar(pal, s, status_bar_h);
+
+        let ent_bd = cx.entity().clone();
+        let menu_backdrop = renku_menu_bar_backdrop(&self.theme, menu_open, move |_ev, _win, cx| {
+            ent_bd.update(cx, |this, cx| {
+                this.menu_bar.close();
+                cx.notify();
+            });
+        });
+        let context_overlay = self.render_context_menu(vp_w, vp_h, cx);
+        let dialog_overlay = self.render_active_dialog(pal, s, cx);
+
+        div()
+            .size_full()
+            .relative()
+            .track_focus(&self.focus_handle)
+            .bg(rgb(pal.bg))
+            .text_color(rgb(pal.text))
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .child(menu_bar_el)
+            .child(top_bar_el)
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(body_el),
+            )
+            .children(progress_el)
+            .child(status_bar_el)
+            .children(menu_backdrop)
+            .children(context_overlay)
+            .children(dialog_overlay)
+    }
+}
+
+impl DropView {
+    fn render_top_bar(
+        &self,
+        pal: DropPalette,
+        s: f32,
+        bar_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let ctrl_h = (30.0 * s).round();
+        let (mode_fg, mode_bg) = match self.settings.receive_mode {
+            ReceiveMode::AskFirst => (pal.accent, pal.accent_soft),
+            ReceiveMode::QuickSave => (pal.ok, pal.ok_soft),
+            ReceiveMode::Off => (pal.muted, pal.surface),
+        };
+        let mode_label = self.catalog.tr(self.settings.receive_mode.label_key()).to_string();
+        let hist_label = if self.history.is_empty() {
+            self.catalog.tr("History").to_string()
+        } else {
+            format!("{} ({})", self.catalog.tr("History"), self.history.len())
+        };
+
+        div()
+            .w_full()
+            .h(px(bar_h))
+            .px(px((14.0 * s).round()))
+            .bg(rgb(pal.toolbar_bg))
+            .border_b_1()
+            .border_color(rgb(pal.border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px((12.0 * s).round()))
+            .child(
+                div()
+                    .h(px(ctrl_h))
+                    .p(px((2.0 * s).round()))
+                    .rounded(px((7.0 * s).round()))
+                    .bg(rgb(pal.surface))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .items_center()
+                    .gap(px((2.0 * s).round()))
+                    .child(self.tab_segment("tab-send", self.catalog.tr("Send"), DropTab::Send, pal, s, cx))
+                    .child(self.tab_segment(
+                        "tab-receive",
+                        self.catalog.tr("Receive"),
+                        DropTab::Receive,
+                        pal,
+                        s,
+                        cx,
+                    ))
+                    .child(self.tab_segment("tab-history", &hist_label, DropTab::History, pal, s, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px((8.0 * s).round()))
+                    .child(
+                        div()
+                            .id("pill-receive-mode")
+                            .h(px(ctrl_h))
+                            .px(px((10.0 * s).round()))
+                            .rounded(px((6.0 * s).round()))
+                            .border_1()
+                            .border_color(rgb(mode_fg))
+                            .text_color(rgb(mode_fg))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px((6.0 * s).round()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_transient_state();
+                                this.settings.receive_mode = this.settings.receive_mode.next_cycle();
+                                this.persist_settings();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px((7.0 * s).round()))
+                                    .h(px((7.0 * s).round()))
+                                    .rounded_full()
+                                    .bg(rgb(mode_fg)),
+                            )
+                            .child(mode_label)
+                            .animated("drop-mode-pill", Motion::snappy())
+                            .bg(mode_bg),
+                    )
+                    .child(
+                        div()
+                            .id("pill-device-name")
+                            .h(px(ctrl_h))
+                            .px(px((10.0 * s).round()))
+                            .rounded(px((6.0 * s).round()))
+                            .bg(rgb(pal.surface))
+                            .border_1()
+                            .border_color(rgb(pal.border))
+                            .text_color(rgb(pal.text))
+                            .text_xs()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_transient_state();
+                                this.tab = DropTab::Receive;
+                                cx.notify();
+                            }))
+                            .child(format!("{}  ·  {}", self.settings.alias, self.local_ip)),
+                    ),
+            )
+    }
+
+    fn tab_segment(
+        &self,
+        id: &'static str,
+        label: &str,
+        tab: DropTab,
+        pal: DropPalette,
+        s: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let active = self.tab == tab;
+        div()
+            .id(id)
+            .h_full()
+            .px(px((12.0 * s).round()))
+            .rounded(px((5.0 * s).round()))
+            .bg(rgb(if active { pal.pane_bg } else { pal.surface }))
+            .text_color(rgb(if active { pal.text } else { pal.muted }))
+            .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .text_xs()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.tab != tab {
+                    this.clear_transient_state();
+                    this.tab = tab;
+                    if tab != DropTab::Send {
+                        this.snippet_focused = false;
+                    }
+                }
+                cx.notify();
+            }))
+            .child(label.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_send_tab(
+        &mut self,
+        pal: DropPalette,
+        s: f32,
+        vp_w: f32,
+        body_y: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let left_w = (vp_w * 0.46).round().clamp((280.0 * s).round(), (460.0 * s).round());
+        let pad = (14.0 * s).round();
+        let gap = (8.0 * s).round();
+        let hdr_h = (20.0 * s).round();
+        let action_row_h = (30.0 * s).round();
+        let snippet_section_h = (164.0 * s).round();
+        let queue_list_h = (height - pad * 2.0 - hdr_h - action_row_h - snippet_section_h - gap * 3.0).max(90.0);
+
+        // --- Left Column: Files Queue ---
+        let row_h = (42.0 * s).round();
+        let visible_q = ((queue_list_h / (row_h + 4.0)).floor() as usize).max(1);
+        self.queue_scroll.update_bounds(self.queue.len(), visible_q);
+        let q_start = self.queue_scroll.offset;
+        let q_end = (q_start + visible_q + 1).min(self.queue.len());
+
+        let mut q_els: Vec<gpui::AnyElement> = Vec::new();
+        if self.queue.is_empty() {
+            q_els.push(
+                div()
+                    .w_full()
+                    .p(px((14.0 * s).round()))
+                    .rounded(px((8.0 * s).round()))
+                    .bg(rgb(pal.bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px((4.0 * s).round()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text))
+                            .child(self.catalog.tr("No files queued yet").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(
+                                self.catalog
+                                    .tr("Add files or a folder, or type a text snippet below.")
+                                    .to_string(),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            for (rel, item) in self.queue[q_start..q_end].iter().enumerate() {
+                let idx = q_start + rel;
+                let item_id = item.id.clone();
+                let item_id_rm = item.id.clone();
+                let name = truncate_ellipsis(&item.display_name, 34);
+                let sz = format_bytes(item.size);
+                q_els.push(
+                    div()
+                        .id(SharedString::from(format!("q-item-{idx}")))
+                        .w_full()
+                        .h(px(row_h))
+                        .flex_shrink_0()
+                        .px(px((10.0 * s).round()))
+                        .rounded(px((6.0 * s).round()))
+                        .bg(rgb(pal.bg))
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px((8.0 * s).round()))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_context_menu(
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    ContextMenuTarget::QueueItem(item_id.clone()),
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.text))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .child(sz),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("q-rm-{idx}")))
+                                .px(px((6.0 * s).round()))
+                                .py(px((2.0 * s).round()))
+                                .rounded(px((4.0 * s).round()))
+                                .bg(rgb(pal.surface))
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.queue.retain(|q| q.id != item_id_rm);
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        let q_scrollbar = (self.queue_scroll.total_items > self.queue_scroll.visible_items).then(|| {
+            self.build_pane_scrollbar(DragTarget::Queue, &self.queue_scroll, queue_list_h, cx)
+        });
+
+        // --- Left Column Bottom: Zero-Reflow GPUI Text Snippet Composer ---
+        let snippet_hdr_h = (20.0 * s).round();
+        let snippet_gap = (6.0 * s).round();
+        let snippet_box_y =
+            body_y + pad + hdr_h + gap + action_row_h + gap + queue_list_h + gap + snippet_hdr_h + snippet_gap;
+        let snippet_box_h = (snippet_section_h - snippet_hdr_h - snippet_gap).max(80.0);
+        let snippet_el = self.render_snippet_editor(
+            pal,
+            s,
+            pad,
+            snippet_box_y,
+            left_w - pad * 2.0,
+            snippet_box_h,
+            window,
+            cx,
+        );
+
+        // --- Right Column: Nearby Devices ---
+        let peers_hdr_h = (32.0 * s).round();
+        let peers_list_h = (height - pad * 2.0 - peers_hdr_h - gap).max(120.0);
+        let peer_card_h = (70.0 * s).round();
+        let visible_peers = ((peers_list_h / (peer_card_h + 8.0)).floor() as usize).max(1);
+        self.peers_scroll
+            .update_bounds(self.peers.len(), visible_peers);
+        let p_start = self.peers_scroll.offset;
+        let p_end = (p_start + visible_peers + 1).min(self.peers.len());
+
+        let has_payload = !self.queue.is_empty() || !self.snippet.text().trim().is_empty();
+        let send_btn_label = if !self.queue.is_empty() {
+            self.catalog.tr("Send Files").to_string()
+        } else if !self.snippet.text().trim().is_empty() {
+            self.catalog.tr("Send Text").to_string()
+        } else {
+            self.catalog.tr("Send").to_string()
+        };
+
+        let mut peer_els: Vec<gpui::AnyElement> = Vec::new();
+        if self.peers.is_empty() {
+            peer_els.push(
+                div()
+                    .w_full()
+                    .p(px((20.0 * s).round()))
+                    .rounded(px((10.0 * s).round()))
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px((8.0 * s).round()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text))
+                            .child(self.catalog.tr("Looking for nearby devices…").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(
+                                self.catalog
+                                    .tr("Open Drop or LocalSend on your Mac, iPhone, Android, or PC on the same Wi-Fi, or click Enter IP…")
+                                    .to_string(),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            for (rel, peer) in self.peers[p_start..p_end].iter().enumerate() {
+                let idx = p_start + rel;
+                let peer_send = peer.clone();
+                let peer_fp = peer.fingerprint.clone();
+                let type_badge = match peer.device_type.to_ascii_lowercase().as_str() {
+                    "mobile" => self.catalog.tr("Phone"),
+                    "tablet" => self.catalog.tr("Tablet"),
+                    _ => self.catalog.tr("Desktop"),
+                };
+                let short_fp = peer.short_fingerprint();
+                let addr_str = peer.address_display();
+                let alias_str = truncate_ellipsis(&peer.alias, 26);
+                let can_send_now = has_payload && !self.sending;
+
+                peer_els.push(
+                    div()
+                        .id(SharedString::from(format!("peer-card-{idx}")))
+                        .w_full()
+                        .h(px(peer_card_h))
+                        .flex_shrink_0()
+                        .px(px((14.0 * s).round()))
+                        .py(px((10.0 * s).round()))
+                        .rounded(px((10.0 * s).round()))
+                        .bg(rgb(pal.card_bg))
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px((10.0 * s).round()))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_context_menu(
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    ContextMenuTarget::Peer(peer_fp.clone()),
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px((4.0 * s).round()))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px((6.0 * s).round()))
+                                        .child(
+                                            div()
+                                                .px(px((6.0 * s).round()))
+                                                .py(px((1.0 * s).round()))
+                                                .rounded(px((4.0 * s).round()))
+                                                .bg(rgb(pal.accent_soft))
+                                                .text_color(rgb(pal.accent))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(type_badge.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(pal.text))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(alias_str),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(format!("{addr_str}  ·  ID {short_fp}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("peer-send-{idx}")))
+                                .px(px((12.0 * s).round()))
+                                .py(px((6.0 * s).round()))
+                                .rounded(px((6.0 * s).round()))
+                                .bg(rgb(if can_send_now {
+                                    pal.accent
+                                } else {
+                                    pal.surface
+                                }))
+                                .text_color(rgb(if can_send_now {
+                                    0xFFFFFF
+                                } else {
+                                    pal.muted
+                                }))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(can_send_now, |d| d.cursor_pointer())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.sending {
+                                        this.start_send_to_peer(peer_send.clone(), None, cx);
+                                    }
+                                }))
+                                .child(send_btn_label.clone()),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        let peers_scrollbar = (self.peers_scroll.total_items > self.peers_scroll.visible_items).then(|| {
+            self.build_pane_scrollbar(DragTarget::Peers, &self.peers_scroll, peers_list_h, cx)
+        });
+
+        div()
+            .w_full()
+            .h(px(height))
+            .flex()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(px(left_w))
+                    .h_full()
+                    .flex_shrink_0()
+                    .p(px(pad))
+                    .bg(rgb(pal.pane_bg))
+                    .border_r_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(hdr_h))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.catalog.tr("FILES TO SEND").to_string()),
+                            )
+                            .when(!self.queue.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("btn-clear-queue")
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.queue.clear();
+                                            this.queue_scroll.offset = 0;
+                                            cx.notify();
+                                        }))
+                                        .child(self.catalog.tr("Clear").to_string()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(action_row_h))
+                            .flex()
+                            .items_center()
+                            .gap(px((6.0 * s).round()))
+                            .child(
+                                div()
+                                    .id("btn-add-files")
+                                    .px(px((10.0 * s).round()))
+                                    .py(px((5.0 * s).round()))
+                                    .rounded(px((6.0 * s).round()))
+                                    .bg(rgb(pal.accent))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_filepanel_add(false, cx);
+                                    }))
+                                    .child(format!("+ {}", self.catalog.tr("Add Files…"))),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-add-folder")
+                                    .px(px((10.0 * s).round()))
+                                    .py(px((5.0 * s).round()))
+                                    .rounded(px((6.0 * s).round()))
+                                    .bg(rgb(pal.surface))
+                                    .border_1()
+                                    .border_color(rgb(pal.border))
+                                    .text_color(rgb(pal.text))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_filepanel_add(true, cx);
+                                    }))
+                                    .child(self.catalog.tr("Add Folder…").to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("queue-scroll-area")
+                            .w_full()
+                            .h(px(queue_list_h))
+                            .flex()
+                            .overflow_hidden()
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                let d = scroll_delta_lines(&ev.delta);
+                                if d != 0 {
+                                    this.queue_scroll.scroll_by(d);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px((4.0 * s).round()))
+                                    .overflow_hidden()
+                                    .children(q_els),
+                            )
+                            .children(q_scrollbar),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(snippet_section_h))
+                            .flex()
+                            .flex_col()
+                            .gap(px(snippet_gap))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(snippet_hdr_h))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.muted))
+                                            .child(self.catalog.tr("TEXT SNIPPET").to_string()),
+                                    )
+                                    .when(!self.snippet.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("btn-clear-snippet")
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.snippet.clear();
+                                                    cx.notify();
+                                                }))
+                                                .child(self.catalog.tr("Clear").to_string()),
+                                        )
+                                    }),
+                            )
+                            .child(snippet_el),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .p(px(pad))
+                    .bg(rgb(pal.bg))
+                    .flex()
+                    .flex_col()
+                    .gap(px((8.0 * s).round()))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(peers_hdr_h))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.catalog.tr("NEARBY DEVICES").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px((6.0 * s).round()))
+                                    .child(
+                                        div()
+                                            .id("btn-rescan")
+                                            .px(px((9.0 * s).round()))
+                                            .py(px((4.0 * s).round()))
+                                            .rounded(px((5.0 * s).round()))
+                                            .bg(rgb(pal.surface))
+                                            .border_1()
+                                            .border_color(rgb(pal.border))
+                                            .text_color(rgb(pal.text))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.dispatch_cmd(DropCmd::RescanDevices, win, cx);
+                                            }))
+                                            .child(self.catalog.tr("Rescan").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-enter-ip")
+                                            .px(px((9.0 * s).round()))
+                                            .py(px((4.0 * s).round()))
+                                            .rounded(px((5.0 * s).round()))
+                                            .bg(rgb(pal.surface))
+                                            .border_1()
+                                            .border_color(rgb(pal.border))
+                                            .text_color(rgb(pal.text))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.dispatch_cmd(DropCmd::ConnectByIp, win, cx);
+                                            }))
+                                            .child(self.catalog.tr("Enter IP…").to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("peers-scroll-area")
+                            .w_full()
+                            .h(px(peers_list_h))
+                            .flex()
+                            .overflow_hidden()
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                let d = scroll_delta_lines(&ev.delta);
+                                if d != 0 {
+                                    this.peers_scroll.scroll_by(d);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px((8.0 * s).round()))
+                                    .overflow_hidden()
+                                    .children(peer_els),
+                            )
+                            .children(peers_scrollbar),
+                    ),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_snippet_editor(
+        &mut self,
+        pal: DropPalette,
+        s: f32,
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let pad_x = (10.0 * s).round();
+        let pad_y = (8.0 * s).round();
+        let row_h = (20.0 * s).round();
+        let font_px = (12.0 * s).round();
+        let avg_char_w = (7.2 * s).max(7.0);
+        let text_w = (box_w - pad_x * 2.0).max(80.0);
+        let wrap_cols = ((text_w / avg_char_w).floor() as usize).clamp(18, 120);
+
+        self.ensure_snippet_visual_rows(wrap_cols);
+        self.snippet_text_origin_x = box_x + pad_x + 1.0;
+        self.snippet_body_origin_y = box_y + pad_y + 1.0;
+        self.snippet_row_h = row_h;
+
+        let max_vis = (((box_h - pad_y * 2.0).max(row_h) / row_h).floor() as usize).max(1);
+        let total = self.snippet_visual_rows.len();
+        let max_scroll = total.saturating_sub(max_vis);
+        if self.snippet_follow_cursor {
+            self.snippet_follow_cursor = false;
+            if let Some(cur_vrow) = self.snippet_cursor_visual_row_index() {
+                if cur_vrow < self.snippet_scroll_row {
+                    self.snippet_scroll_row = cur_vrow;
+                } else if cur_vrow >= self.snippet_scroll_row + max_vis {
+                    self.snippet_scroll_row = cur_vrow + 1 - max_vis;
+                }
+            }
+        }
+        self.snippet_scroll_row = self.snippet_scroll_row.min(max_scroll);
+        let start = self.snippet_scroll_row;
+        let end = (start + max_vis).min(total);
+
+        let base_font = window.text_style().font();
+        let sel_range = self.snippet.selection_range();
+        let sel_bg = if self.theme.is_dark() {
+            0x3B82F655
+        } else {
+            0x2563EB38
+        };
+
+        let mut shapes = Vec::with_capacity(end.saturating_sub(start));
+        let mut row_els = Vec::with_capacity(end.saturating_sub(start));
+
+        if self.snippet.is_empty() && !self.snippet_focused {
+            self.snippet_visible_shapes.clear();
+            row_els.push(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(
+                        self.catalog
+                            .tr("Type or paste text to send to any nearby device…")
+                            .to_string(),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            for (rel, vr) in self.snippet_visual_rows[start..end].iter().enumerate() {
+                let vrow_idx = start + rel;
+                let line_idx = vr.line_idx;
+                let is_last_of_line = self
+                    .snippet_visual_rows
+                    .get(vrow_idx + 1)
+                    .is_none_or(|nxt| nxt.line_idx != line_idx);
+                let show_caret = self.snippet_focused
+                    && line_idx == self.snippet.cursor_line
+                    && self.snippet.cursor_col >= vr.start_char
+                    && (self.snippet.cursor_col < vr.end_char
+                        || (self.snippet.cursor_col == vr.end_char && is_last_of_line));
+
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(vr.display_text.clone()),
+                    px(font_px),
+                    &[TextRun {
+                        len: vr.display_text.len(),
+                        font: base_font.clone(),
+                        color: rgb(pal.text).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }],
+                    None,
+                );
+
+                let sel_overlay = sel_range.and_then(|((sl, sc), (el, ec))| {
+                    if line_idx < sl || line_idx > el {
+                        return None;
+                    }
+                    let rs = if line_idx == sl { sc.max(vr.start_char) } else { vr.start_char };
+                    let re = if line_idx == el { ec.min(vr.end_char) } else { vr.end_char };
+                    let crosses = line_idx < el && is_last_of_line;
+                    if rs > re || (rs == re && !crosses) {
+                        return None;
+                    }
+                    let x0 = f32::from(shaped.x_for_index(vr.display_byte_for_col(rs)));
+                    let x1 = f32::from(shaped.x_for_index(vr.display_byte_for_col(re)))
+                        + if crosses { (5.0 * s).round() } else { 0.0 };
+                    Some(
+                        div()
+                            .absolute()
+                            .top(px(2.0))
+                            .bottom(px(2.0))
+                            .left(px(x0))
+                            .w(px((x1 - x0).max(2.0)))
+                            .rounded(px(2.0))
+                            .bg(rgba(sel_bg)),
+                    )
+                });
+
+                let caret_overlay = show_caret.then(|| {
+                    let cb = vr.display_byte_for_col(self.snippet.cursor_col);
+                    let cx_px = f32::from(shaped.x_for_index(cb));
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(cx_px))
+                        .w(px(2.0))
+                        .h(px((row_h - 4.0).max(12.0)))
+                        .bg(rgb(pal.accent))
+                });
+
+                shapes.push((vr.clone(), shaped));
+                let local_idx = shapes.len() - 1;
+                let row_text = if vr.display_text.is_empty() {
+                    " ".to_string()
+                } else {
+                    vr.display_text.clone()
+                };
+
+                row_els.push(
+                    div()
+                        .id(SharedString::from(format!("snip-row-{vrow_idx}")))
+                        .relative()
+                        .w_full()
+                        .h(px(row_h))
+                        .flex_shrink_0()
+                        .text_size(px(font_px))
+                        .text_color(rgb(pal.text))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.context_menu = None;
+                                this.snippet_focused = true;
+                                if let Some((vr_ref, sh_ref)) =
+                                    this.snippet_visible_shapes.get(local_idx)
+                                {
+                                    let lx = (f32::from(ev.position.x) - this.snippet_text_origin_x)
+                                        .max(0.0);
+                                    let bi = sh_ref.closest_index_for_x(px(lx));
+                                    let col = vr_ref.col_for_display_byte(bi);
+                                    let l = vr_ref.line_idx;
+                                    if ev.click_count >= 2 {
+                                        this.snippet.select_word_at(l, col);
+                                        this.snippet_selecting = false;
+                                    } else {
+                                        this.snippet.set_cursor_ext(l, col, ev.modifiers.shift);
+                                        this.snippet_selecting = true;
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .children(sel_overlay)
+                        .child(row_text)
+                        .children(caret_overlay)
+                        .into_any_element(),
+                );
+            }
+            self.snippet_visible_shapes = shapes;
+        }
+
+        div()
+            .id("snippet-editor-box")
+            .w_full()
+            .h(px(box_h))
+            .px(px(pad_x))
+            .py(px(pad_y))
+            .rounded(px((8.0 * s).round()))
+            .bg(rgb(pal.input_bg))
+            .border_1()
+            .border_color(rgb(if self.snippet_focused {
+                pal.accent
+            } else {
+                pal.border
+            }))
+            .cursor_text()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let d = scroll_delta_lines(&ev.delta);
+                if d != 0 {
+                    this.snippet_follow_cursor = false;
+                    if d > 0 {
+                        this.snippet_scroll_row = this.snippet_scroll_row.saturating_add(d as usize);
+                    } else {
+                        this.snippet_scroll_row =
+                            this.snippet_scroll_row.saturating_sub(d.unsigned_abs());
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.context_menu = None;
+                    this.snippet_focused = true;
+                    let last = this.snippet.lines.len().saturating_sub(1);
+                    let col = this.snippet.line_len(last);
+                    this.snippet.set_cursor_ext(last, col, ev.modifiers.shift);
+                    this.snippet_selecting = false;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.snippet_focused = true;
+                    this.open_context_menu(
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        ContextMenuTarget::Snippet,
+                    );
+                    cx.notify();
+                }),
+            )
+            .children(row_els)
+    }
+
+    fn render_receive_tab(
+        &self,
+        pal: DropPalette,
+        s: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let addr_display = format!("{}:{}", self.local_ip, self.active_port);
+        let fp_short = self.short_local_fingerprint();
+        let pin_status = if self.settings.pin.is_some() {
+            self.catalog.tr("Enabled")
+        } else {
+            self.catalog.tr("Disabled")
+        };
+        let dl_label = format_folder_display(&self.settings.download_dir);
+
+        div()
+            .w_full()
+            .h(px(height))
+            .p(px((20.0 * s).round()))
+            .bg(rgb(pal.bg))
+            .flex()
+            .justify_center()
+            .items_start()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(px((580.0 * s).round()))
+                    .max_w_full()
+                    .p(px((18.0 * s).round()))
+                    .rounded(px((12.0 * s).round()))
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px((12.0 * s).round()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.muted))
+                            .child(self.catalog.tr("THIS DEVICE").to_string()),
+                    )
+                    .child(self.receive_row(
+                        pal,
+                        s,
+                        self.catalog.tr("Device Name"),
+                        &self.settings.alias,
+                        Some((
+                            "rc-rename",
+                            self.catalog.tr("Change…"),
+                            DropCmd::RenameDevice,
+                        )),
+                        true,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .py(px((6.0 * s).round()))
+                            .border_b_1()
+                            .border_color(rgb(pal.border))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px((12.0 * s).round()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.catalog.tr("Network Address").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px((8.0 * s).round()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.text))
+                                            .child(addr_display.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("rc-copy-addr")
+                                            .px(px((8.0 * s).round()))
+                                            .py(px((4.0 * s).round()))
+                                            .rounded(px((5.0 * s).round()))
+                                            .bg(rgb(pal.surface))
+                                            .border_1()
+                                            .border_color(rgb(pal.border))
+                                            .text_color(rgb(pal.text))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    addr_display.clone(),
+                                                ));
+                                                this.set_toast(
+                                                    this.catalog.tr("Copied to clipboard").to_string(),
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child(self.catalog.tr("Copy Address").to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .py(px((6.0 * s).round()))
+                            .border_b_1()
+                            .border_color(rgb(pal.border))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px((12.0 * s).round()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.catalog.tr("Fingerprint").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px((8.0 * s).round()))
+                                    .child(
+                                        div()
+                                            .px(px((8.0 * s).round()))
+                                            .py(px((2.0 * s).round()))
+                                            .rounded(px((5.0 * s).round()))
+                                            .bg(rgb(pal.accent_soft))
+                                            .text_color(rgb(pal.accent))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(fp_short),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("rc-copy-fp")
+                                            .px(px((8.0 * s).round()))
+                                            .py(px((4.0 * s).round()))
+                                            .rounded(px((5.0 * s).round()))
+                                            .bg(rgb(pal.surface))
+                                            .border_1()
+                                            .border_color(rgb(pal.border))
+                                            .text_color(rgb(pal.text))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    this.fingerprint.clone(),
+                                                ));
+                                                this.set_toast(
+                                                    this.catalog.tr("Copied to clipboard").to_string(),
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child(self.catalog.tr("Copy Fingerprint").to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .py(px((6.0 * s).round()))
+                            .border_b_1()
+                            .border_color(rgb(pal.border))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px((12.0 * s).round()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.catalog.tr("Receive Mode").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .p(px((2.0 * s).round()))
+                                    .rounded(px((7.0 * s).round()))
+                                    .bg(rgb(pal.surface))
+                                    .border_1()
+                                    .border_color(rgb(pal.border))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px((2.0 * s).round()))
+                                    .child(self.mode_option("rm-ask", ReceiveMode::AskFirst, pal, s, cx))
+                                    .child(self.mode_option("rm-quick", ReceiveMode::QuickSave, pal, s, cx))
+                                    .child(self.mode_option("rm-off", ReceiveMode::Off, pal, s, cx)),
+                            ),
+                    )
+                    .child(self.receive_row(
+                        pal,
+                        s,
+                        self.catalog.tr("PIN Protection"),
+                        pin_status,
+                        Some(("rc-pin", self.catalog.tr("Change…"), DropCmd::ConfigurePin)),
+                        true,
+                        cx,
+                    ))
+                    .child(self.receive_row(
+                        pal,
+                        s,
+                        self.catalog.tr("Save Folder"),
+                        &dl_label,
+                        Some((
+                            "rc-open-dl",
+                            self.catalog.tr("Open Folder"),
+                            DropCmd::OpenDownloads,
+                        )),
+                        false,
+                        cx,
+                    )),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn receive_row(
+        &self,
+        pal: DropPalette,
+        s: f32,
+        label: &str,
+        value: &str,
+        btn: Option<(&'static str, &str, DropCmd)>,
+        bottom_border: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .w_full()
+            .py(px((6.0 * s).round()))
+            .when(bottom_border, |d| d.border_b_1().border_color(rgb(pal.border)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px((12.0 * s).round()))
+            .child(div().text_xs().text_color(rgb(pal.muted)).child(label.to_string()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px((8.0 * s).round()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text))
+                            .child(value.to_string()),
+                    )
+                    .children(btn.map(|(id, blabel, cmd)| {
+                        div()
+                            .id(id)
+                            .px(px((8.0 * s).round()))
+                            .py(px((4.0 * s).round()))
+                            .rounded(px((5.0 * s).round()))
+                            .bg(rgb(pal.surface))
+                            .border_1()
+                            .border_color(rgb(pal.border))
+                            .text_color(rgb(pal.text))
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, win, cx| {
+                                this.dispatch_cmd(cmd.clone(), win, cx);
+                            }))
+                            .child(blabel.to_string())
+                    })),
+            )
+    }
+
+    fn mode_option(
+        &self,
+        id: &'static str,
+        mode: ReceiveMode,
+        pal: DropPalette,
+        s: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let active = self.settings.receive_mode == mode;
+        let active_fg = match mode {
+            ReceiveMode::QuickSave => pal.ok,
+            ReceiveMode::AskFirst => pal.accent,
+            ReceiveMode::Off => pal.muted,
+        };
+        div()
+            .id(id)
+            .px(px((10.0 * s).round()))
+            .py(px((4.0 * s).round()))
+            .rounded(px((5.0 * s).round()))
+            .bg(rgb(if active { pal.pane_bg } else { pal.surface }))
+            .text_color(rgb(if active { active_fg } else { pal.muted }))
+            .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .text_xs()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.settings.receive_mode = mode;
+                this.persist_settings();
+                cx.notify();
+            }))
+            .child(self.catalog.tr(mode.label_key()).to_string())
+    }
+
+    fn render_history_tab(
+        &mut self,
+        pal: DropPalette,
+        s: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let pad = (16.0 * s).round();
+        let list_h = (height - pad * 2.0).max(120.0);
+        let row_h = (64.0 * s).round();
+        let visible = ((list_h / (row_h + 8.0)).floor() as usize).max(1);
+        self.history_scroll.update_bounds(self.history.len(), visible);
+        let start = self.history_scroll.offset;
+        let end = (start + visible + 1).min(self.history.len());
+
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        if self.history.is_empty() {
+            rows.push(
+                div()
+                    .w_full()
+                    .p(px((20.0 * s).round()))
+                    .rounded(px((10.0 * s).round()))
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px((6.0 * s).round()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text))
+                            .child(self.catalog.tr("No transfers yet").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(
+                                self.catalog
+                                    .tr("Sent and received files or text snippets will appear here.")
+                                    .to_string(),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            for (rel, item) in self.history[start..end].iter().enumerate() {
+                let idx = start + rel;
+                let hist_id = item.id.clone();
+                let dir_label = match item.direction {
+                    TransferDirection::Sent => self.catalog.tr("Sent"),
+                    TransferDirection::Received => self.catalog.tr("Received"),
+                };
+                let (out_label, out_fg, out_bg) = match item.outcome {
+                    TransferOutcome::Completed => (self.catalog.tr("Completed"), pal.ok, pal.ok_soft),
+                    TransferOutcome::Declined => (self.catalog.tr("Declined"), pal.warn, pal.warn_soft),
+                    TransferOutcome::Canceled => (self.catalog.tr("Canceled"), pal.muted, pal.surface),
+                    TransferOutcome::Failed => (self.catalog.tr("Failed"), pal.danger, pal.danger_soft),
+                };
+                let text_copy = item.text_preview.clone();
+                let open_path = item.saved_paths.first().cloned();
+                let meta_line = format!(
+                    "{}  ·  {}  ·  {}",
+                    item.peer_alias,
+                    format_bytes(item.total_bytes),
+                    format_epoch_short(item.timestamp_epoch)
+                );
+
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("hist-row-{idx}")))
+                        .w_full()
+                        .h(px(row_h))
+                        .flex_shrink_0()
+                        .px(px((14.0 * s).round()))
+                        .py(px((10.0 * s).round()))
+                        .rounded(px((8.0 * s).round()))
+                        .bg(rgb(pal.card_bg))
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px((10.0 * s).round()))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_context_menu(
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    ContextMenuTarget::HistoryItem(hist_id.clone()),
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px((4.0 * s).round()))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px((6.0 * s).round()))
+                                        .child(
+                                            div()
+                                                .px(px((6.0 * s).round()))
+                                                .py(px((1.0 * s).round()))
+                                                .rounded(px((4.0 * s).round()))
+                                                .bg(rgb(pal.accent_soft))
+                                                .text_color(rgb(pal.accent))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(dir_label.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px((6.0 * s).round()))
+                                                .py(px((1.0 * s).round()))
+                                                .rounded(px((4.0 * s).round()))
+                                                .bg(rgb(out_bg))
+                                                .text_color(rgb(out_fg))
+                                                .text_xs()
+                                                .child(out_label.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(pal.text))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(truncate_ellipsis(&item.summary, 48)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(meta_line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px((6.0 * s).round()))
+                                .children(text_copy.map(|txt| {
+                                    div()
+                                        .id(SharedString::from(format!("hist-copy-{idx}")))
+                                        .px(px((9.0 * s).round()))
+                                        .py(px((4.0 * s).round()))
+                                        .rounded(px((5.0 * s).round()))
+                                        .bg(rgb(pal.surface))
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                        .text_color(rgb(pal.text))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                sanitize_multiline_text(&txt),
+                                            ));
+                                            this.set_toast(
+                                                this.catalog.tr("Copied to clipboard").to_string(),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child(self.catalog.tr("Copy Text").to_string())
+                                }))
+                                .children(open_path.map(|p| {
+                                    div()
+                                        .id(SharedString::from(format!("hist-open-{idx}")))
+                                        .px(px((9.0 * s).round()))
+                                        .py(px((4.0 * s).round()))
+                                        .rounded(px((5.0 * s).round()))
+                                        .bg(rgb(pal.surface))
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                        .text_color(rgb(pal.text))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |_, _, _, _| {
+                                            if let Some(parent) = p.parent() {
+                                                open_in_tracker(parent);
+                                            }
+                                        }))
+                                        .child(self.catalog.tr("Reveal in Tracker").to_string())
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let sb = (self.history_scroll.total_items > self.history_scroll.visible_items).then(|| {
+            self.build_pane_scrollbar(DragTarget::History, &self.history_scroll, list_h, cx)
+        });
+        div()
+            .id("history-pane")
+            .w_full()
+            .h(px(height))
+            .p(px(pad))
+            .bg(rgb(pal.bg))
+            .flex()
+            .overflow_hidden()
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let d = scroll_delta_lines(&ev.delta);
+                if d != 0 {
+                    this.history_scroll.scroll_by(d);
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px((8.0 * s).round()))
+                    .overflow_hidden()
+                    .children(rows),
+            )
+            .children(sb)
+    }
+
+    fn render_progress_banner(
+        &self,
+        pal: DropPalette,
+        s: f32,
+        bar_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let prog = self.active_progress.as_ref()?;
+        let pct = ((prog.bytes_done as f64 / prog.bytes_total.max(1) as f64).clamp(0.0, 1.0) * 100.0)
+            as f32;
+        let verb = match prog.direction {
+            TransferDirection::Sent => self.catalog.tr("Sending…"),
+            TransferDirection::Received => self.catalog.tr("Receiving…"),
+        };
+        let detail = format!(
+            "{verb} {}  ·  {} / {}  ·  {}",
+            truncate_ellipsis(&prog.current_file, 28),
+            format_bytes(prog.bytes_done),
+            format_bytes(prog.bytes_total),
+            format_speed(prog.bytes_per_sec)
+        );
+        let can_cancel = prog.direction == TransferDirection::Sent && self.sending;
+
+        Some(
+            div()
+                .w_full()
+                .h(px(bar_h))
+                .px(px((14.0 * s).round()))
+                .bg(rgb(pal.accent_soft))
+                .border_t_1()
+                .border_color(rgb(pal.border))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px((12.0 * s).round()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px((4.0 * s).round()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.text))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(detail),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px((5.0 * s).round()))
+                                .rounded_full()
+                                .bg(rgb(pal.surface))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(pct / 100.0))
+                                        .bg(rgb(pal.accent)),
+                                ),
+                        ),
+                )
+                .when(can_cancel, |d| {
+                    d.child(
+                        div()
+                            .id("btn-cancel-transfer")
+                            .px(px((10.0 * s).round()))
+                            .py(px((4.0 * s).round()))
+                            .rounded(px((5.0 * s).round()))
+                            .bg(rgb(pal.danger))
+                            .text_color(rgb(0xFFFFFF))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_send.store(true, Ordering::SeqCst);
+                                cx.notify();
+                            }))
+                            .child(self.catalog.tr("Cancel").to_string()),
+                    )
+                }),
+        )
+    }
+
+    fn render_status_bar(&self, pal: DropPalette, s: f32, bar_h: f32) -> impl IntoElement + use<> {
+        let server_text = if !self.server_listening || self.settings.receive_mode == ReceiveMode::Off {
+            self.catalog.tr("Receiving paused").to_string()
+        } else {
+            format!(
+                "{} {}:{}",
+                self.catalog.tr("Listening on"),
+                self.local_ip,
+                self.active_port
+            )
+        };
+        let left_text = match &self.status_toast {
+            Some((t, _)) => format!("{t}  ·  {server_text}"),
+            None => server_text,
+        };
+        let dev_unit = if self.peers.len() == 1 {
+            self.catalog.tr("device")
+        } else {
+            self.catalog.tr("devices")
+        };
+        let file_unit = if self.queue.len() == 1 {
+            self.catalog.tr("file")
+        } else {
+            self.catalog.tr("files")
+        };
+        let right_text = format!(
+            "{} {dev_unit}  ·  {} {file_unit}",
+            self.peers.len(),
+            self.queue.len()
+        );
+
+        div()
+            .w_full()
+            .h(px(bar_h))
+            .px(px((12.0 * s).round()))
+            .bg(rgb(pal.toolbar_bg))
+            .border_t_1()
+            .border_color(rgb(pal.border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px((12.0 * s).round()))
+            .text_xs()
+            .text_color(rgb(pal.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(left_text),
+            )
+            .child(div().flex_shrink_0().child(right_text))
+    }
+
+    fn render_context_menu(
+        &self,
+        vp_w: f32,
+        vp_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let cm = self.context_menu.as_ref()?;
+        #[derive(Clone)]
+        enum CtxAction {
+            Cmd(DropCmd),
+            ClearSnippet,
+            RemoveQueue(String),
+            SendPeer(PeerDevice),
+            CopyStr(String),
+            OpenPath(PathBuf),
+        }
+
+        let entries: Vec<(MenuItem, Option<CtxAction>)> = match &cm.target {
+            ContextMenuTarget::Snippet => vec![
+                (
+                    MenuItem::action(self.catalog.tr("Cut"))
+                        .with_shortcut("Alt+X")
+                        .with_enabled(self.snippet.has_selection()),
+                    Some(CtxAction::Cmd(DropCmd::Cut)),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Copy"))
+                        .with_shortcut("Alt+C")
+                        .with_enabled(!self.snippet.is_empty()),
+                    Some(CtxAction::Cmd(DropCmd::Copy)),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Paste")).with_shortcut("Alt+V"),
+                    Some(CtxAction::Cmd(DropCmd::Paste)),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Select All"))
+                        .with_shortcut("Alt+A")
+                        .with_enabled(!self.snippet.is_empty()),
+                    Some(CtxAction::Cmd(DropCmd::SelectAll)),
+                ),
+                (MenuItem::Separator, None),
+                (
+                    MenuItem::action(self.catalog.tr("Clear"))
+                        .with_enabled(!self.snippet.is_empty()),
+                    Some(CtxAction::ClearSnippet),
+                ),
+            ],
+            ContextMenuTarget::QueueItem(qid) => vec![
+                (
+                    MenuItem::action(self.catalog.tr("Remove from Queue"))
+                        .with_enabled(self.queue.iter().any(|q| &q.id == qid)),
+                    Some(CtxAction::RemoveQueue(qid.clone())),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Clear Queue"))
+                        .with_enabled(!self.queue.is_empty()),
+                    Some(CtxAction::Cmd(DropCmd::ClearQueue)),
+                ),
+            ],
+            ContextMenuTarget::Peer(fp) => {
+                let peer = self.peers.iter().find(|p| &p.fingerprint == fp).cloned()?;
+                let can_send = (!self.queue.is_empty() || !self.snippet.text().trim().is_empty())
+                    && !self.sending;
+                vec![
+                    (
+                        MenuItem::action(self.catalog.tr("Send to Device")).with_enabled(can_send),
+                        Some(CtxAction::SendPeer(peer.clone())),
+                    ),
+                    (MenuItem::Separator, None),
+                    (
+                        MenuItem::action(self.catalog.tr("Copy Address")),
+                        Some(CtxAction::CopyStr(peer.address_display())),
+                    ),
+                    (
+                        MenuItem::action(self.catalog.tr("Copy Fingerprint")),
+                        Some(CtxAction::CopyStr(peer.fingerprint)),
+                    ),
+                ]
+            }
+            ContextMenuTarget::HistoryItem(hid) => {
+                let item = self.history.iter().find(|h| &h.id == hid)?;
+                let mut v = Vec::new();
+                if let Some(ref txt) = item.text_preview {
+                    v.push((
+                        MenuItem::action(self.catalog.tr("Copy Text")),
+                        Some(CtxAction::CopyStr(txt.clone())),
+                    ));
+                }
+                if let Some(p) = item.saved_paths.first().and_then(|p| p.parent()) {
+                    v.push((
+                        MenuItem::action(self.catalog.tr("Reveal in Tracker")),
+                        Some(CtxAction::OpenPath(p.to_path_buf())),
+                    ));
+                }
+                if !v.is_empty() {
+                    v.push((MenuItem::Separator, None));
+                }
+                v.push((
+                    MenuItem::action(self.catalog.tr("Clear History")),
+                    Some(CtxAction::Cmd(DropCmd::ClearHistory)),
+                ));
+                v
+            }
+        };
+
+        let items: Vec<MenuItem> = entries.iter().map(|(it, _)| it.clone()).collect();
+        let actions: Vec<Option<CtxAction>> = entries.into_iter().map(|(_, a)| a).collect();
+        let m = self.theme.metrics();
+        let menu_w = menu_dropdown_width(&self.theme, &items, 185.0);
+        let item_h = (m.plain_font + 10.0).ceil();
+        let est_h: f32 = items
+            .iter()
+            .map(|it| match it {
+                MenuItem::Separator => 7.0,
+                _ => item_h,
+            })
+            .sum::<f32>()
+            + 10.0;
+        let left = cm.x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
+        let top = cm.y.clamp(8.0, (vp_h - est_h - 8.0).max(8.0));
+
+        let ent_sel = cx.entity().clone();
+        let popup = renku_popup_menu_items(&self.theme, &items, None, menu_w, move |idx, _ev, win, cx| {
+            let act = actions.get(idx).and_then(|a| a.clone());
+            ent_sel.update(cx, |this, cx| {
+                this.context_menu = None;
+                match act {
+                    Some(CtxAction::Cmd(c)) => this.dispatch_cmd(c, win, cx),
+                    Some(CtxAction::ClearSnippet) => {
+                        this.snippet.clear();
+                        cx.notify();
+                    }
+                    Some(CtxAction::RemoveQueue(qid)) => {
+                        this.queue.retain(|q| q.id != qid);
+                        cx.notify();
+                    }
+                    Some(CtxAction::SendPeer(p)) => {
+                        this.start_send_to_peer(p, None, cx);
+                    }
+                    Some(CtxAction::CopyStr(s)) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(sanitize_multiline_text(&s)));
+                        this.set_toast(this.catalog.tr("Copied to clipboard").to_string(), cx);
+                        cx.notify();
+                    }
+                    Some(CtxAction::OpenPath(p)) => {
+                        open_in_tracker(&p);
+                        cx.notify();
+                    }
+                    None => cx.notify(),
+                }
+            });
+        });
+
+        Some(
+            div()
+                .id("drop-context-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .child(popup),
+                ),
+        )
+    }
+
+    fn render_active_dialog(
+        &self,
+        pal: DropPalette,
+        s: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let dlg = self.dialog.as_ref()?;
+        let ent = cx.entity().clone();
+        match dlg {
+            ActiveDialog::IncomingOffer { offer, .. } => {
+                let short_fp: String = offer.sender_fingerprint.chars().take(8).collect();
+                let subtitle = if offer.text_preview.is_some() {
+                    format!(
+                        "{} ({}) {} {}",
+                        offer.sender_alias,
+                        offer.sender_ip,
+                        self.catalog.tr("wants to send you"),
+                        self.catalog.tr("a text message")
+                    )
+                } else {
+                    let file_unit = if offer.files.len() == 1 {
+                        self.catalog.tr("file")
+                    } else {
+                        self.catalog.tr("files")
+                    };
+                    format!(
+                        "{} ({}) {} {} {file_unit} ({})",
+                        offer.sender_alias,
+                        offer.sender_ip,
+                        self.catalog.tr("wants to send you"),
+                        offer.files.len(),
+                        format_bytes(offer.total_bytes)
+                    )
+                };
+                let mut rows: Vec<gpui::AnyElement> = Vec::new();
+                if let Some(ref txt) = offer.text_preview {
+                    rows.push(
+                        div()
+                            .w_full()
+                            .p(px((8.0 * s).round()))
+                            .rounded(px((6.0 * s).round()))
+                            .bg(rgb(pal.input_bg))
+                            .border_1()
+                            .border_color(rgb(pal.border))
+                            .text_xs()
+                            .text_color(rgb(pal.text))
+                            .child(truncate_ellipsis(&sanitize_display_text(txt), 160))
+                            .into_any_element(),
+                    );
+                } else {
+                    for f in offer.files.iter().take(5) {
+                        rows.push(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(rgb(pal.text))
+                                        .child(truncate_ellipsis(
+                                            &sanitize_received_filename(&f.file_name),
+                                            36,
+                                        )),
+                                )
+                                .child(div().text_color(rgb(pal.muted)).child(format_bytes(f.size)))
+                                .into_any_element(),
+                        );
+                    }
+                    if offer.files.len() > 5 {
+                        rows.push(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child(format!("+{} …", offer.files.len() - 5))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                if !short_fp.is_empty() {
+                    rows.push(
+                        div()
+                            .pt(px((4.0 * s).round()))
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child(format!("{} {}", self.catalog.tr("Fingerprint"), short_fp))
+                            .into_any_element(),
+                    );
+                }
+
+                let body = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px((4.0 * s).round()))
+                    .children(rows);
+                let spec = DialogSpec::new(self.catalog.tr("Incoming Transfer"))
+                    .subtitle(subtitle)
+                    .action(DialogAction::standard(self.catalog.tr("Decline")))
+                    .action(DialogAction::primary(self.catalog.tr("Accept")));
+                Some(renku_dialog_modal_animated(
+                    "drop-offer-modal",
+                    &self.theme,
+                    &spec,
+                    body,
+                    move |idx, _ev, _win, cx| {
+                        ent.update(cx, |this, cx| {
+                            if let Some(ActiveDialog::IncomingOffer { offer: o, .. }) =
+                                this.dialog.take()
+                            {
+                                let dec = if idx == 1 {
+                                    OfferDecision::Accept
+                                } else {
+                                    OfferDecision::Decline
+                                };
+                                let _ = o.reply_tx.send(dec);
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+            }
+            ActiveDialog::EnterPin { pin, error, .. } => {
+                let masked = if pin.is_empty() {
+                    format!("{}|", self.catalog.tr("PIN…"))
+                } else {
+                    format!("{}|", "•".repeat(pin.chars().count()))
+                };
+                let body = self.text_input_modal_body(pal, s, masked, pin.is_empty(), error.as_deref());
+                let spec = DialogSpec::new(self.catalog.tr("Enter Recipient PIN"))
+                    .subtitle(self.catalog.tr("This device requires a PIN to accept transfers."))
+                    .action(DialogAction::standard(self.catalog.tr("Cancel")))
+                    .action(DialogAction::primary(self.catalog.tr("Send")));
+                Some(renku_dialog_modal_animated(
+                    "drop-pin-modal",
+                    &self.theme,
+                    &spec,
+                    body,
+                    move |idx, _ev, _win, cx| {
+                        ent.update(cx, |this, cx| {
+                            if idx == 1 {
+                                this.confirm_active_dialog(cx);
+                            } else {
+                                this.dialog = None;
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+            }
+            ActiveDialog::ConnectIp { input, error } => {
+                let display = if input.is_empty() {
+                    format!("{}|", self.catalog.tr("IP address…"))
+                } else {
+                    format!("{input}|")
+                };
+                let body = self.text_input_modal_body(pal, s, display, input.is_empty(), error.as_deref());
+                let spec = DialogSpec::new(self.catalog.tr("Connect by IP"))
+                    .subtitle(self.catalog.tr("Enter a LocalSend or Drop IP address (e.g. 192.168.1.25 or 192.168.1.25:53317)."))
+                    .action(DialogAction::standard(self.catalog.tr("Cancel")))
+                    .action(DialogAction::primary(self.catalog.tr("Connect")));
+                Some(renku_dialog_modal_animated(
+                    "drop-ip-modal",
+                    &self.theme,
+                    &spec,
+                    body,
+                    move |idx, _ev, _win, cx| {
+                        ent.update(cx, |this, cx| {
+                            if idx == 1 {
+                                this.confirm_active_dialog(cx);
+                            } else {
+                                this.dialog = None;
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+            }
+            ActiveDialog::RenameDevice { input, error } => {
+                let display = if input.is_empty() {
+                    format!("{}|", self.catalog.tr("Device name…"))
+                } else {
+                    format!("{input}|")
+                };
+                let body = self.text_input_modal_body(pal, s, display, input.is_empty(), error.as_deref());
+                let spec = DialogSpec::new(self.catalog.tr("Rename Device"))
+                    .subtitle(self.catalog.tr("Choose how this RenkuOS device appears to nearby devices."))
+                    .action(DialogAction::standard(self.catalog.tr("Cancel")))
+                    .action(DialogAction::primary(self.catalog.tr("Save")));
+                Some(renku_dialog_modal_animated(
+                    "drop-rename-modal",
+                    &self.theme,
+                    &spec,
+                    body,
+                    move |idx, _ev, _win, cx| {
+                        ent.update(cx, |this, cx| {
+                            if idx == 1 {
+                                this.confirm_active_dialog(cx);
+                            } else {
+                                this.dialog = None;
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+            }
+            ActiveDialog::ConfigurePin { input } => {
+                let display = if input.is_empty() {
+                    format!("{}|", self.catalog.tr("PIN…"))
+                } else {
+                    format!("{}|", "•".repeat(input.chars().count()))
+                };
+                let body = self.text_input_modal_body(pal, s, display, input.is_empty(), None);
+                let spec = DialogSpec::new(self.catalog.tr("Set Receive PIN"))
+                    .subtitle(self.catalog.tr("Require a PIN before accepting incoming transfers. Leave empty to disable."))
+                    .action(DialogAction::standard(self.catalog.tr("Cancel")))
+                    .action(DialogAction::primary(self.catalog.tr("Save")));
+                Some(renku_dialog_modal_animated(
+                    "drop-cfg-pin-modal",
+                    &self.theme,
+                    &spec,
+                    body,
+                    move |idx, _ev, _win, cx| {
+                        ent.update(cx, |this, cx| {
+                            if idx == 1 {
+                                this.confirm_active_dialog(cx);
+                            } else {
+                                this.dialog = None;
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+            }
+        }
+    }
+
+    fn text_input_modal_body(
+        &self,
+        pal: DropPalette,
+        s: f32,
+        text: String,
+        is_placeholder: bool,
+        error: Option<&str>,
+    ) -> gpui::Div {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px((6.0 * s).round()))
+            .child(
+                div()
+                    .w_full()
+                    .h(px((32.0 * s).round()))
+                    .px(px((10.0 * s).round()))
+                    .rounded(px((6.0 * s).round()))
+                    .bg(rgb(pal.input_bg))
+                    .border_1()
+                    .border_color(rgb(if error.is_some() {
+                        pal.danger
+                    } else {
+                        pal.accent
+                    }))
+                    .flex()
+                    .items_center()
+                    .text_sm()
+                    .text_color(rgb(if is_placeholder { pal.muted } else { pal.text }))
+                    .child(text),
+            )
+            .children(error.map(|e| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.danger))
+                    .child(sanitize_display_text(e))
+            }))
+    }
+}
+
+fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars || max_chars < 4 {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn format_folder_display(p: &Path) -> String {
+    let raw = sanitize_display_text(&p.display().to_string());
+    if let Some(rest) = raw.strip_prefix("/boot/home/") {
+        return format!("~/{rest}");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(rest) = raw.strip_prefix(&format!("{home}/"))
+    {
+        return format!("~/{rest}");
+    }
+    raw
+}
+
+fn scroll_delta_lines(delta: &ScrollDelta) -> isize {
+    match delta {
+        ScrollDelta::Lines(pt) => {
+            let y = -pt.y;
+            if !y.is_finite() {
+                return 0;
+            }
+            let c = y.clamp(-50.0, 50.0);
+            if c > 0.0 {
+                (c.ceil() as isize).max(1)
+            } else if c < 0.0 {
+                (c.floor() as isize).min(-1)
+            } else {
+                0
+            }
+        }
+        ScrollDelta::Pixels(pt) => {
+            let y = -f32::from(pt.y);
+            if !y.is_finite() {
+                return 0;
+            }
+            if y > 2.0 {
+                1
+            } else if y < -2.0 {
+                -1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn file_change_sig(path: &Path) -> Option<(SystemTime, u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+
+fn open_in_tracker(dir: &Path) {
+    if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let bin = Path::new("/boot/system/bin/open");
+    if is_regular_file_nofollow(bin) {
+        let _ = std::process::Command::new(bin)
+            .arg(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+fn safe_panel_title(title: &str) -> String {
+    let clean = sanitize_display_text(title);
+    let t = clean.trim();
+    if t.is_empty() || t.starts_with('-') {
+        "Drop".to_string()
+    } else {
+        t.chars().take(64).collect()
+    }
+}
+
+fn is_valid_panel_output(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn run_filepanel(title: &str, default_dir: &Path, folders_only: bool) -> Vec<PathBuf> {
+    let bin = Path::new("/boot/system/bin/filepanel");
+    if !is_regular_file_nofollow(bin) {
+        return Vec::new();
+    }
+    let safe_dir = if default_dir.is_absolute()
+        && !default_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        && std::fs::symlink_metadata(default_dir).is_ok_and(|m| m.file_type().is_dir())
+    {
+        default_dir.to_path_buf()
+    } else {
+        default_download_dir()
+    };
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("-l")
+        .arg("-k")
+        .arg(if folders_only { "d" } else { "f" })
+        .arg("-t")
+        .arg(safe_panel_title(title))
+        .arg("-d")
+        .arg(&safe_dir)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_valid_panel_output(p))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::point;
+
+    #[test]
+    fn helpers_sanitize_scroll_and_paths() {
+        assert_eq!(
+            scroll_delta_lines(&ScrollDelta::Lines(point(0.0, f32::NAN))),
+            0
+        );
+        assert_eq!(safe_panel_title("-evil"), "Drop");
+        assert!(is_valid_panel_output(Path::new("/boot/home/Downloads/a.txt")));
+        assert!(!is_valid_panel_output(Path::new("/boot/home/../etc/passwd")));
+        assert_eq!(format_folder_display(Path::new("/boot/home/Downloads")), "~/Downloads");
+        assert_eq!(truncate_ellipsis("abcdefghij", 6), "abcde…");
+    }
+}

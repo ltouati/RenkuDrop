@@ -1,0 +1,103 @@
+1	spanish	application/x-vnd.RenkuOS-Drop	0
+Drop	Drop		Drop
+File	Drop		Archivo
+Edit	Drop		Editar
+View	Drop		Ver
+Add Files…	Drop		Añadir archivos…
+Add Folder…	Drop		Añadir carpeta…
+Clear Queue	Drop		Vaciar cola
+Connect by IP…	Drop		Conectar por IP…
+Open Downloads Folder	Drop		Abrir carpeta Descargas
+Quit	Drop		Salir
+Cut	Drop		Cortar
+Copy	Drop		Copiar
+Paste	Drop		Pegar
+Select All	Drop		Seleccionar todo
+Rename Device…	Drop		Renombrar dispositivo…
+Set Receive PIN…	Drop		Configurar PIN…
+Send	Drop		Enviar
+Receive	Drop		Recibir
+History	Drop		Historial
+Ask First	Drop		Preguntar
+Quick Save	Drop		Guardado rápido
+Off	Drop		Desactivado
+Rescan Nearby Devices	Drop		Buscar dispositivos
+Clear History	Drop		Borrar historial
+Rescan	Drop		Buscar
+Enter IP…	Drop		Introducir IP…
+FILES TO SEND	Drop		ARCHIVOS PARA ENVIAR
+TEXT SNIPPET	Drop		FRAGMENTO DE TEXTO
+NEARBY DEVICES	Drop		DISPOSITIVOS CERCANOS
+Type or paste text to send to any nearby device…	Drop		Escribe o pega texto para enviar…
+No files queued yet	Drop		Aún no hay archivos en cola
+Add files or a folder, or type a text snippet below.	Drop		Añade archivos o una carpeta, o escribe un texto abajo.
+Looking for nearby devices…	Drop		Buscando dispositivos cercanos…
+Open Drop or LocalSend on your Mac, iPhone, Android, or PC on the same Wi-Fi, or click Enter IP…	Drop		Abre Drop o LocalSend en tu Mac, iPhone, Android o PC en el mismo Wi-Fi, o pulsa Introducir IP…
+Send Text	Drop		Enviar texto
+Send Files	Drop		Enviar archivos
+Send to Device	Drop		Enviar al dispositivo
+Clear	Drop		Limpiar
+Cancel	Drop		Cancelar
+Accept	Drop		Aceptar
+Decline	Drop		Rechazar
+Save	Drop		Guardar
+Connect	Drop		Conectar
+THIS DEVICE	Drop		ESTE DISPOSITIVO
+Device Name	Drop		Nombre del dispositivo
+Network Address	Drop		Dirección de red
+Fingerprint	Drop		Huella digital
+Receive Mode	Drop		Modo de recepción
+PIN Protection	Drop		Protección con PIN
+Save Folder	Drop		Carpeta de destino
+Disabled	Drop		Desactivado
+Enabled	Drop		Activado
+Change…	Drop		Cambiar…
+Open Folder	Drop		Abrir carpeta
+Copy Fingerprint	Drop		Copiar huella
+Copy Address	Drop		Copiar dirección
+Copy Text	Drop		Copiar texto
+Reveal in Tracker	Drop		Mostrar en Tracker
+Remove from Queue	Drop		Quitar de la cola
+No transfers yet	Drop		Aún no hay transferencias
+Sent and received files or text snippets will appear here.	Drop		Los archivos y textos enviados o recibidos aparecerán aquí.
+Sent	Drop		Enviado
+Received	Drop		Recibido
+Completed	Drop		Completado
+Declined	Drop		Rechazado
+Canceled	Drop		Cancelado
+Failed	Drop		Error
+Incoming Transfer	Drop		Transferencia entrante
+wants to send you	Drop		quiere enviarte
+a text message	Drop		un mensaje de texto
+Enter Recipient PIN	Drop		Introduce el PIN del destinatario
+This device requires a PIN to accept transfers.	Drop		Este dispositivo requiere un PIN para aceptar transferencias.
+Connect by IP	Drop		Conectar por IP
+Enter a LocalSend or Drop IP address (e.g. 192.168.1.25 or 192.168.1.25:53317).	Drop		Introduce una IP de Drop o LocalSend (ej. 192.168.1.25 o 192.168.1.25:53317).
+Rename Device	Drop		Renombrar dispositivo
+Choose how this RenkuOS device appears to nearby devices.	Drop		Elige cómo aparece este dispositivo RenkuOS en la red.
+Set Receive PIN	Drop		Configurar PIN de recepción
+Require a PIN before accepting incoming transfers. Leave empty to disable.	Drop		Exigir un PIN para transferencias entrantes. Déjalo vacío para desactivar.
+Listening on	Drop		Escuchando en
+Receiving paused	Drop		Recepción en pausa
+Copied to clipboard	Drop		Copiado al portapapeles
+Transfer complete	Drop		Transferencia completada
+Transfer declined	Drop		Transferencia rechazada
+Transfer canceled	Drop		Transferencia cancelada
+Transfer failed	Drop		Error en la transferencia
+Device connected	Drop		Dispositivo conectado
+Could not reach device	Drop		No se pudo conectar
+Scanning nearby devices…	Drop		Buscando dispositivos…
+device	Drop		dispositivo
+devices	Drop		dispositivos
+file	Drop		archivo
+files	Drop		archivos
+item	Drop		elemento
+items	Drop		elementos
+Desktop	Drop		Ordenador
+Phone	Drop		Teléfono
+Tablet	Drop		Tableta
+Sending…	Drop		Enviando…
+Receiving…	Drop		Recibiendo…
+PIN…	Drop		PIN…
+Device name…	Drop		Nombre del dispositivo…
+IP address…	Drop		Dirección IP…

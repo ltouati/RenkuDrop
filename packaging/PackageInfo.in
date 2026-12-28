@@ -1,0 +1,27 @@
+name			renku_drop
+version			@VERSION@-1
+architecture	x86_64
+summary			"Zero-config LocalSend v2 LAN file and text sharing for RenkuOS"
+description		"Drop is a native GPUI LAN file, folder, and text sharing application for RenkuOS speaking the LocalSend v2 protocol over UDP multicast discovery and pure-Rust TLS 1.3 with SHA-256 device fingerprints. Interoperates out of the box with LocalSend on macOS, iOS, Android, Linux, and Windows, and includes a RenkuShell Control Center quick-toggle widget."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_drop = @VERSION@
+	app:drop = @VERSION@
+	cmd:renku_drop = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuDrop"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuDrop"
+}

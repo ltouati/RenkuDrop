@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/renku-drop-core",
+    "crates/renku-drop-widget",
+]
+
+[package]
+name = "renku-drop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-config LocalSend v2 LAN file and text sharing app for RenkuOS built on GPUI"
+
+[[bin]]
+name = "renku-drop"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-drop-core = { path = "crates/renku-drop-core" }
+renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-window = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.hpkg
+*.sha256
+*.rsrc
+__pycache__/
+*.pyc

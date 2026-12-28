@@ -1,0 +1,103 @@
+1	japanese	application/x-vnd.RenkuOS-Drop	0
+Drop	Drop		Drop
+File	Drop		ファイル
+Edit	Drop		編集
+View	Drop		表示
+Add Files…	Drop		ファイルを追加…
+Add Folder…	Drop		フォルダを追加…
+Clear Queue	Drop		キューを空にする
+Connect by IP…	Drop		IPで接続…
+Open Downloads Folder	Drop		ダウンロードフォルダを開く
+Quit	Drop		終了
+Cut	Drop		切り取り
+Copy	Drop		コピー
+Paste	Drop		貼り付け
+Select All	Drop		すべて選択
+Rename Device…	Drop		デバイス名を変更…
+Set Receive PIN…	Drop		受信PINを設定…
+Send	Drop		送信
+Receive	Drop		受信
+History	Drop		履歴
+Ask First	Drop		毎回確認
+Quick Save	Drop		自動保存
+Off	Drop		オフ
+Rescan Nearby Devices	Drop		近くのデバイスを再検索
+Clear History	Drop		履歴を消去
+Rescan	Drop		再検索
+Enter IP…	Drop		IPを入力…
+FILES TO SEND	Drop		送信するファイル
+TEXT SNIPPET	Drop		テキスト送信
+NEARBY DEVICES	Drop		近くのデバイス
+Type or paste text to send to any nearby device…	Drop		近くのデバイスに送るテキストを入力または貼り付け…
+No files queued yet	Drop		送信待ちのファイルはありません
+Add files or a folder, or type a text snippet below.	Drop		ファイルやフォルダを追加するか、下にテキストを入力してください。
+Looking for nearby devices…	Drop		近くのデバイスを検索中…
+Open Drop or LocalSend on your Mac, iPhone, Android, or PC on the same Wi-Fi, or click Enter IP…	Drop		同じWi-Fi上のMac・iPhone・Android・PCでDropまたはLocalSendを開くか、「IPを入力…」をクリックしてください。
+Send Text	Drop		テキストを送信
+Send Files	Drop		ファイルを送信
+Send to Device	Drop		このデバイスに送信
+Clear	Drop		消去
+Cancel	Drop		キャンセル
+Accept	Drop		受け入れる
+Decline	Drop		拒否
+Save	Drop		保存
+Connect	Drop		接続
+THIS DEVICE	Drop		このデバイス
+Device Name	Drop		デバイス名
+Network Address	Drop		ネットワークアドレス
+Fingerprint	Drop		フィンガープリント
+Receive Mode	Drop		受信モード
+PIN Protection	Drop		PIN保護
+Save Folder	Drop		保存先フォルダ
+Disabled	Drop		無効
+Enabled	Drop		有効
+Change…	Drop		変更…
+Open Folder	Drop		フォルダを開く
+Copy Fingerprint	Drop		フィンガープリントをコピー
+Copy Address	Drop		アドレスをコピー
+Copy Text	Drop		テキストをコピー
+Reveal in Tracker	Drop		Trackerで表示
+Remove from Queue	Drop		キューから削除
+No transfers yet	Drop		転送履歴はまだありません
+Sent and received files or text snippets will appear here.	Drop		送受信したファイルやテキストがここに表示されます。
+Sent	Drop		送信済み
+Received	Drop		受信済み
+Completed	Drop		完了
+Declined	Drop		拒否
+Canceled	Drop		キャンセル
+Failed	Drop		失敗
+Incoming Transfer	Drop		受信リクエスト
+wants to send you	Drop		から送信リクエスト
+a text message	Drop		テキストメッセージ
+Enter Recipient PIN	Drop		送信先PINを入力
+This device requires a PIN to accept transfers.	Drop		このデバイスは受信にPINが必要です。
+Connect by IP	Drop		IPで接続
+Enter a LocalSend or Drop IP address (e.g. 192.168.1.25 or 192.168.1.25:53317).	Drop		DropまたはLocalSendのIPアドレスを入力してください（例: 192.168.1.25）。
+Rename Device	Drop		デバイス名を変更
+Choose how this RenkuOS device appears to nearby devices.	Drop		近くのデバイスに表示される名前を設定します。
+Set Receive PIN	Drop		受信PINを設定
+Require a PIN before accepting incoming transfers. Leave empty to disable.	Drop		受信前にPINを要求します。空欄にすると無効になります。
+Listening on	Drop		待機中:
+Receiving paused	Drop		受信停止中
+Copied to clipboard	Drop		クリップボードにコピーしました
+Transfer complete	Drop		転送が完了しました
+Transfer declined	Drop		転送が拒否されました
+Transfer canceled	Drop		転送をキャンセルしました
+Transfer failed	Drop		転送に失敗しました
+Device connected	Drop		デバイスに接続しました
+Could not reach device	Drop		デバイスに接続できませんでした
+Scanning nearby devices…	Drop		近くのデバイスを検索中…
+device	Drop		台のデバイス
+devices	Drop		台のデバイス
+file	Drop		件のファイル
+files	Drop		件のファイル
+item	Drop		件
+items	Drop		件
+Desktop	Drop		デスクトップ
+Phone	Drop		スマートフォン
+Tablet	Drop		タブレット
+Sending…	Drop		送信中…
+Receiving…	Drop		受信中…
+PIN…	Drop		PIN…
+Device name…	Drop		デバイス名…
+IP address…	Drop		IPアドレス…

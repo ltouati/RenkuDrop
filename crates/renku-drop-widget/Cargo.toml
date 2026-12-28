@@ -1,0 +1,14 @@
+[package]
+name = "renku-drop-widget"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "RenkuShell Control Center widget plugin for RenkuOS Drop"
+
+[[bin]]
+name = "renku-drop-widget"
+path = "src/main.rs"
+
+[dependencies]
+renku-drop-core = { path = "../renku-drop-core" }
+serde_json = "1.0"
