@@ -55,7 +55,8 @@ def style_linear_grad(x1: float, y1: float, x2: float, y2: float, stops) -> byte
 
 
 def path_poly(pts, closed: bool = True) -> bytes:
-    flags = 0x02 | (0x01 if closed else 0x00)
+    # Haiku FlatIconFormat.h: PATH_FLAG_CLOSED = 1<<1 (0x02), PATH_FLAG_NO_CURVES = 1<<3 (0x08)
+    flags = 0x08 | (0x02 if closed else 0x00)
     out = bytearray([flags, len(pts)])
     for x, y in pts:
         out.extend(enc_coord(x))
@@ -174,7 +175,7 @@ resource app_flags B_SINGLE_LAUNCH;
 resource app_version {{
 \tmajor  = 0,
 \tmiddle = 1,
-\tminor  = 0,
+\tminor  = 2,
 \tvariety = B_APPV_FINAL,
 \tinternal = 0,
 \tshort_info = "Drop",

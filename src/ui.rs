@@ -141,6 +141,7 @@ pub struct DropView {
     settings_sig: Option<(SystemTime, u64, u64)>,
     local_ip: String,
     fingerprint: String,
+    identity: Arc<TlsIdentity>,
     active_port: u16,
     use_https: bool,
     server_listening: bool,
@@ -226,9 +227,11 @@ impl DropView {
         let settings_sig = file_change_sig(&cfg.settings_dir.join("settings.json"));
 
         let history = load_history(&cfg.settings_dir);
-        let identity = TlsIdentity::load_or_generate(&cfg.settings_dir)
-            .or_else(|_| TlsIdentity::generate_ephemeral())
-            .expect("TLS identity generation failed");
+        let identity = Arc::new(
+            TlsIdentity::load_or_generate(&cfg.settings_dir)
+                .or_else(|_| TlsIdentity::generate_ephemeral())
+                .expect("TLS identity generation failed"),
+        );
         let fingerprint = identity.fingerprint.clone();
         let local_ip = detect_local_ipv4();
 
@@ -240,7 +243,7 @@ impl DropView {
         let bind_primary = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), desired_port);
         let server_res = start_drop_server(
             bind_primary,
-            identity.clone(),
+            (*identity).clone(),
             settings.clone(),
             cfg.use_https,
             server_tx.clone(),
@@ -248,7 +251,7 @@ impl DropView {
         .or_else(|_| {
             start_drop_server(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                identity,
+                (*identity).clone(),
                 settings.clone(),
                 cfg.use_https,
                 server_tx,
@@ -267,6 +270,7 @@ impl DropView {
             DiscoveryConfig {
                 alias: settings.alias.clone(),
                 fingerprint: fingerprint.clone(),
+                identity: Some(Arc::clone(&identity)),
                 multicast_port: LOCALSEND_DEFAULT_PORT,
                 server_port: if server_listening { active_port } else { 0 },
                 protocol: if cfg.use_https { "https" } else { "http" }.to_string(),
@@ -316,6 +320,7 @@ impl DropView {
             settings_sig,
             local_ip,
             fingerprint,
+            identity,
             active_port,
             use_https: cfg.use_https,
             server_listening,
@@ -429,12 +434,20 @@ impl DropView {
     }
 
     fn local_info(&self) -> LocalSendInfoDto {
+        // LocalSend v2.2 (iOS) requires non-zero port and protocol inside prepare-upload.info
+        // or it rejects the transfer with HTTP 400 "Invalid JSON body".
         LocalSendInfoDto {
             alias: self.settings.alias.clone(),
             version: LOCALSEND_PROTOCOL_VERSION.to_string(),
             device_model: Some("RenkuOS".to_string()),
             device_type: Some("desktop".to_string()),
             fingerprint: self.fingerprint.clone(),
+            port: Some(if self.server_listening {
+                self.active_port
+            } else {
+                self.settings.port
+            }),
+            protocol: Some(if self.use_https { "https" } else { "http" }.to_string()),
             download: false,
         }
     }
@@ -664,6 +677,7 @@ impl DropView {
         self.cancel_send.store(false, Ordering::SeqCst);
         let cancel = Arc::clone(&self.cancel_send);
         let local_info = self.local_info();
+        let client_id = Arc::clone(&self.identity);
         let prog_tx = self.send_progress_tx.clone();
         let peer_clone = peer.clone();
         let kind_clone = kind.clone();
@@ -681,14 +695,19 @@ impl DropView {
                         PendingSendKind::Files(items) => send_files_to_peer(
                             &peer_clone,
                             &local_info,
+                            Some(&client_id),
                             items,
                             pin.as_deref(),
                             &cancel,
                             Some(&prog_tx),
                         ),
-                        PendingSendKind::Text(txt) => {
-                            send_text_to_peer(&peer_clone, &local_info, txt, pin.as_deref())
-                        }
+                        PendingSendKind::Text(txt) => send_text_to_peer(
+                            &peer_clone,
+                            &local_info,
+                            Some(&client_id),
+                            txt,
+                            pin.as_deref(),
+                        ),
                     }
                 })
                 .await;
@@ -784,6 +803,7 @@ impl DropView {
         let ok_msg = self.catalog.tr("Device connected").to_string();
         let fail_msg = self.catalog.tr("Could not reach device").to_string();
         let own_fp = self.fingerprint.clone();
+        let client_id = Arc::clone(&self.identity);
         let announced_port = if self.server_listening {
             self.active_port
         } else {
@@ -803,13 +823,14 @@ impl DropView {
                     match register_with_peer_https(
                         &ip,
                         port,
+                        Some(&client_id),
                         &local_ann,
                         Duration::from_secs(3),
                         Duration::from_secs(5),
                     ) {
                         Ok(peer) => Ok(peer),
                         Err(RegisterError::HttpStatus(404 | 405)) => {
-                            probe_peer_info_checked(&ip, port, true, Some(&own_fp))
+                            probe_peer_info_checked(&ip, port, true, Some(&own_fp), Some(&client_id))
                         }
                         Err(err) => Err(err.to_string()),
                     }
@@ -3698,7 +3719,31 @@ fn is_valid_panel_output(path: &Path) -> bool {
             .any(|c| matches!(c, Component::ParentDir))
 }
 
+const MAX_FILEPANEL_OUTPUT_BYTES: usize = 64 * 1024;
+
+fn parse_filepanel_stdout(raw: &[u8]) -> Vec<PathBuf> {
+    let capped = &raw[..raw.len().min(MAX_FILEPANEL_OUTPUT_BYTES)];
+    let text = String::from_utf8_lossy(capped);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r').trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if is_valid_panel_output(&path) {
+            out.push(path);
+            if out.len() >= MAX_OFFER_FILES {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn run_filepanel(title: &str, default_dir: &Path, folders_only: bool) -> Vec<PathBuf> {
+    use std::io::Read;
+
     let bin = Path::new("/boot/system/bin/filepanel");
     if !is_regular_file_nofollow(bin) {
         return Vec::new();
@@ -3722,19 +3767,26 @@ fn run_filepanel(title: &str, default_dir: &Path, folders_only: bool) -> Vec<Pat
         .arg("-d")
         .arg(&safe_dir)
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let Ok(out) = cmd.output() else {
+    let Ok(mut child) = cmd.spawn() else {
         return Vec::new();
     };
-    if !out.status.success() {
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout
+            .take((MAX_FILEPANEL_OUTPUT_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf);
+    }
+    let Ok(status) = child.wait() else {
+        return Vec::new();
+    };
+    // Haiku's /boot/system/bin/filepanel often exits with code 1 even on Open because
+    // BFilePanel posts B_CANCEL while hiding right after RefsReceived writes paths to stdout.
+    if !status.success() && status.code() != Some(1) {
         return Vec::new();
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    raw.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(PathBuf::from)
-        .filter(|p| is_valid_panel_output(p))
-        .collect()
+    parse_filepanel_stdout(&buf)
 }
 
 fn upsert_peer_into(peers: &mut Vec<PeerDevice>, own_fingerprint: &str, peer: PeerDevice) {
@@ -3785,6 +3837,15 @@ mod tests {
         assert!(!is_valid_panel_output(Path::new("/boot/home/../etc/passwd")));
         assert_eq!(format_folder_display(Path::new("/boot/home/Downloads")), "~/Downloads");
         assert_eq!(truncate_ellipsis("abcdefghij", 6), "abcde…");
+        assert_eq!(
+            parse_filepanel_stdout(
+                b"/boot/home/Downloads/a.png\n/boot/home/../etc/passwd\n\r\n/boot/home/folder\n"
+            ),
+            vec![
+                PathBuf::from("/boot/home/Downloads/a.png"),
+                PathBuf::from("/boot/home/folder"),
+            ]
+        );
     }
 
     #[test]

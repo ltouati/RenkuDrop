@@ -8,11 +8,11 @@ use crate::model::{
     MAX_OFFER_FILES, MAX_OFFER_TOTAL_BYTES, MAX_TEXT_SNIPPET_BYTES, OutgoingFileItem, PeerDevice,
     PrepareUploadRequestDto, PrepareUploadResponseDto, ReceiveMode, TransferDirection,
     TransferHistoryEntry, TransferOutcome, constant_time_eq, constant_time_hash_eq,
-    ensure_private_or_safe_dir, finalize_unique_dest_file, now_epoch_secs, random_hex,
-    sanitize_alias, sanitize_display_text, sanitize_display_text_capped, sanitize_multiline_text,
-    sanitize_received_filename,
+    ensure_private_or_safe_dir, finalize_unique_dest_file, is_valid_sha256_hex, now_epoch_secs,
+    random_hex, sanitize_alias, sanitize_display_text, sanitize_display_text_capped,
+    sanitize_multiline_text, sanitize_received_filename,
 };
-use crate::tls::{TlsIdentity, build_client_config, build_server_config};
+use crate::tls::{TlsIdentity, build_client_config_with_identity, build_server_config};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, ServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
@@ -506,7 +506,7 @@ pub fn start_drop_server(
     } else {
         None
     };
-    let fingerprint = identity.fingerprint;
+    let fingerprint = identity.fingerprint.clone();
     let coord_tx = spawn_session_coordinator(initial_settings);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
@@ -855,8 +855,54 @@ fn local_info_dto(settings: &DropSettings, fingerprint: &str) -> LocalSendInfoDt
         device_model: Some("RenkuOS".to_string()),
         device_type: Some("desktop".to_string()),
         fingerprint: fingerprint.to_string(),
+        port: None,
+        protocol: None,
         download: false,
     }
+}
+
+struct RemotePeerMeta<'a> {
+    alias: &'a str,
+    version: &'a str,
+    device_model: Option<&'a str>,
+    device_type: Option<&'a str>,
+    fingerprint: &'a str,
+}
+
+fn build_remote_peer(
+    meta: RemotePeerMeta<'_>,
+    ip: String,
+    port: u16,
+    protocol: String,
+    own_fingerprint: &str,
+) -> Option<PeerDevice> {
+    let fp = sanitize_display_text_capped(meta.fingerprint, 128);
+    if fp.is_empty() || fp.eq_ignore_ascii_case(own_fingerprint) || port == 0 {
+        return None;
+    }
+    let alias = {
+        let a = sanitize_alias(meta.alias);
+        if a.is_empty() { ip.clone() } else { a }
+    };
+    Some(PeerDevice {
+        alias,
+        version: sanitize_display_text_capped(meta.version, 16),
+        device_model: meta
+            .device_model
+            .map(|s| sanitize_display_text_capped(s, 64))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Device".into()),
+        device_type: meta
+            .device_type
+            .map(|s| sanitize_display_text_capped(s, 24))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "desktop".into()),
+        fingerprint: fp,
+        ip,
+        port,
+        protocol,
+        last_seen_epoch: now_epoch_secs(),
+    })
 }
 
 fn serve_http_request<S: Read + Write>(
@@ -884,44 +930,26 @@ fn serve_http_request<S: Read + Write>(
         }
         ("POST", "/api/localsend/v2/register") => {
             let body = read_body_to_vec(&mut reader, &head, 16 * 1024)?;
-            if let Ok(dto) = serde_json::from_slice::<crate::model::AnnouncementDto>(&body) {
-                let fp = sanitize_display_text_capped(&dto.fingerprint, 128);
-                if !fp.is_empty() && !fp.eq_ignore_ascii_case(fingerprint) && dto.port > 0 {
-                    let alias = {
-                        let a = sanitize_alias(&dto.alias);
-                        if a.is_empty() {
-                            peer_addr.ip().to_string()
-                        } else {
-                            a
-                        }
-                    };
-                    let peer = PeerDevice {
-                        alias,
-                        version: sanitize_display_text_capped(&dto.version, 16),
-                        device_model: dto
-                            .device_model
-                            .as_deref()
-                            .map(|s| sanitize_display_text_capped(s, 64))
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Device".into()),
-                        device_type: dto
-                            .device_type
-                            .as_deref()
-                            .map(|s| sanitize_display_text_capped(s, 24))
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "desktop".into()),
-                        fingerprint: fp,
-                        ip: peer_addr.ip().to_string(),
-                        port: dto.port,
-                        protocol: if dto.protocol.eq_ignore_ascii_case("http") {
-                            "http".into()
-                        } else {
-                            "https".into()
-                        },
-                        last_seen_epoch: now_epoch_secs(),
-                    };
-                    let _ = event_tx.try_send(ServerEvent::PeerRegistered(peer));
-                }
+            if let Ok(dto) = serde_json::from_slice::<crate::model::AnnouncementDto>(&body)
+                && let Some(peer) = build_remote_peer(
+                    RemotePeerMeta {
+                        alias: &dto.alias,
+                        version: &dto.version,
+                        device_model: dto.device_model.as_deref(),
+                        device_type: dto.device_type.as_deref(),
+                        fingerprint: &dto.fingerprint,
+                    },
+                    peer_addr.ip().to_string(),
+                    dto.port,
+                    if dto.protocol.eq_ignore_ascii_case("http") {
+                        "http".into()
+                    } else {
+                        "https".into()
+                    },
+                    fingerprint,
+                )
+            {
+                let _ = event_tx.try_send(ServerEvent::PeerRegistered(peer));
             }
             let settings = fetch_settings(coord_tx);
             let resp = serde_json::to_vec(&local_info_dto(&settings, fingerprint))
@@ -1036,7 +1064,7 @@ fn serve_http_request<S: Read + Write>(
                 }
             };
             let sender_ip = peer_addr.ip().to_string();
-            let sender_fp = sanitize_display_text(&req.info.fingerprint);
+            let sender_fp = sanitize_display_text_capped(&req.info.fingerprint, 128);
 
             // Only take the 204 inline-text fast-path if the preview covers the ENTIRE payload
             // (real .txt file transfers may carry a truncated preview and still need /upload!).
@@ -1062,7 +1090,7 @@ fn serve_http_request<S: Read + Write>(
                     offer_id,
                     sender_alias: sender_alias.clone(),
                     sender_ip: sender_ip.clone(),
-                    sender_fingerprint: sender_fp,
+                    sender_fingerprint: sender_fp.clone(),
                     files: file_list.clone(),
                     total_bytes,
                     text_preview: inline_text.clone(),
@@ -1102,6 +1130,34 @@ fn serve_http_request<S: Read + Write>(
                         br#"{"message":"Declined by user"}"#,
                     );
                 }
+            }
+
+            // Post-validation & post-consent: auto-register verified HTTPS peers with valid
+            // SHA-256 fingerprint and explicit unprivileged port so accepted senders appear
+            // in Nearby Devices without enabling unauthenticated MAX_PEERS DoS or HTTP downgrade.
+            let sender_is_https = !req
+                .info
+                .protocol
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("http"));
+            if sender_is_https
+                && is_valid_sha256_hex(&sender_fp)
+                && let Some(sender_port) = req.info.port.filter(|&p| p >= 1024)
+                && let Some(peer) = build_remote_peer(
+                    RemotePeerMeta {
+                        alias: &req.info.alias,
+                        version: &req.info.version,
+                        device_model: req.info.device_model.as_deref(),
+                        device_type: req.info.device_type.as_deref(),
+                        fingerprint: &sender_fp,
+                    },
+                    sender_ip.clone(),
+                    sender_port,
+                    "https".into(),
+                    fingerprint,
+                )
+            {
+                let _ = event_tx.try_send(ServerEvent::PeerRegistered(peer));
             }
 
             // If pure inline text message with preview, LocalSend protocol returns 204 (no upload needed)!
@@ -1496,6 +1552,7 @@ fn connect_peer_durations(
     port: u16,
     use_https: bool,
     expected_fp: Option<String>,
+    client_identity: Option<&TlsIdentity>,
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Result<(ClientStream, Arc<std::sync::OnceLock<String>>), String> {
@@ -1505,13 +1562,14 @@ fn connect_peer_durations(
     let addr = SocketAddr::new(parsed_ip, port);
     let tcp = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| format!("cannot connect to {addr}: {e}"))?;
-    wrap_client_stream(tcp, use_https, expected_fp, io_timeout)
+    wrap_client_stream(tcp, use_https, expected_fp, client_identity, io_timeout)
 }
 
 fn wrap_client_stream(
     tcp: TcpStream,
     use_https: bool,
     expected_fp: Option<String>,
+    client_identity: Option<&TlsIdentity>,
     io_timeout: Duration,
 ) -> Result<(ClientStream, Arc<std::sync::OnceLock<String>>), String> {
     let clamped = io_timeout.max(Duration::from_millis(50));
@@ -1521,7 +1579,7 @@ fn wrap_client_stream(
         .map_err(|e| format!("failed to set write timeout: {e}"))?;
 
     if use_https {
-        let (cfg, observed) = build_client_config(expected_fp)?;
+        let (cfg, observed) = build_client_config_with_identity(expected_fp, client_identity)?;
         let sni = ServerName::try_from("localhost").map_err(|_| "invalid SNI")?;
         let conn = ClientConnection::new(cfg, sni)
             .map_err(|e| format!("TLS init error: {e}"))?;
@@ -1536,6 +1594,7 @@ fn connect_peer_timeout(
     port: u16,
     use_https: bool,
     expected_fp: Option<String>,
+    client_identity: Option<&TlsIdentity>,
     read_timeout_secs: u64,
 ) -> Result<(ClientStream, Arc<std::sync::OnceLock<String>>), String> {
     connect_peer_durations(
@@ -1543,6 +1602,7 @@ fn connect_peer_timeout(
         port,
         use_https,
         expected_fp,
+        client_identity,
         Duration::from_secs(5),
         Duration::from_secs(read_timeout_secs),
     )
@@ -1553,8 +1613,9 @@ fn connect_peer(
     port: u16,
     use_https: bool,
     expected_fp: Option<String>,
+    client_identity: Option<&TlsIdentity>,
 ) -> Result<(ClientStream, Arc<std::sync::OnceLock<String>>), String> {
-    connect_peer_timeout(ip, port, use_https, expected_fp, 65)
+    connect_peer_timeout(ip, port, use_https, expected_fp, client_identity, 65)
 }
 
 fn format_host_header(ip: &str, port: u16) -> String {
@@ -1704,7 +1765,7 @@ fn peer_from_info_dto(
 }
 
 pub fn probe_peer_info(ip: &str, port: u16, use_https: bool) -> Result<PeerDevice, String> {
-    probe_peer_info_checked(ip, port, use_https, None)
+    probe_peer_info_checked(ip, port, use_https, None, None)
 }
 
 pub fn probe_peer_info_checked(
@@ -1712,10 +1773,18 @@ pub fn probe_peer_info_checked(
     port: u16,
     use_https: bool,
     own_fingerprint: Option<&str>,
+    client_identity: Option<&TlsIdentity>,
 ) -> Result<PeerDevice, String> {
     let io_timeout = Duration::from_secs(5);
-    let (mut stream, observed) =
-        connect_peer_durations(ip, port, use_https, None, Duration::from_secs(3), io_timeout)?;
+    let (mut stream, observed) = connect_peer_durations(
+        ip,
+        port,
+        use_https,
+        None,
+        client_identity,
+        Duration::from_secs(3),
+        io_timeout,
+    )?;
     let deadline = Instant::now() + io_timeout;
     let host = format_host_header(ip, port);
     let req = format!(
@@ -1811,27 +1880,34 @@ fn send_register_on_stream(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerTimeouts {
+    pub connect: Duration,
+    pub io: Duration,
+}
+
 /// Perform a LocalSend v2 `POST /api/localsend/v2/register` handshake with a peer,
-/// enforcing an overall wall-clock `io_timeout` across TLS handshake + response body.
+/// enforcing an overall wall-clock `timeouts.io` across TLS handshake + response body.
 pub fn register_with_peer(
     ip: &str,
     port: u16,
     use_https: bool,
     expected_fp: Option<String>,
+    client_identity: Option<&TlsIdentity>,
     local_announcement: &AnnouncementDto,
-    connect_timeout: Duration,
-    io_timeout: Duration,
+    timeouts: PeerTimeouts,
 ) -> Result<PeerDevice, RegisterError> {
     let (stream, observed) = connect_peer_durations(
         ip,
         port,
         use_https,
         expected_fp,
-        connect_timeout,
-        io_timeout,
+        client_identity,
+        timeouts.connect,
+        timeouts.io,
     )
     .map_err(RegisterError::Transport)?;
-    let deadline = Instant::now() + io_timeout;
+    let deadline = Instant::now() + timeouts.io;
     send_register_on_stream(
         stream,
         observed,
@@ -1844,10 +1920,11 @@ pub fn register_with_peer(
 }
 
 /// HTTPS-only LocalSend v2 `POST /api/localsend/v2/register` handshake for discovery and
-/// manual IP connections (never silently downgrades HTTPS to plaintext HTTP).
+/// manual IP connections (presents mTLS client certificate and never silently downgrades to HTTP).
 pub fn register_with_peer_https(
     ip: &str,
     port: u16,
+    client_identity: Option<&TlsIdentity>,
     local_announcement: &AnnouncementDto,
     connect_timeout: Duration,
     io_timeout: Duration,
@@ -1857,15 +1934,19 @@ pub fn register_with_peer_https(
         port,
         true,
         None,
+        client_identity,
         local_announcement,
-        connect_timeout,
-        io_timeout,
+        PeerTimeouts {
+            connect: connect_timeout,
+            io: io_timeout,
+        },
     )
 }
 
 pub fn send_text_to_peer(
     peer: &PeerDevice,
     local_info: &LocalSendInfoDto,
+    client_identity: Option<&TlsIdentity>,
     text: &str,
     pin: Option<&str>,
 ) -> Result<TransferHistoryEntry, SendError> {
@@ -1902,7 +1983,13 @@ pub fn send_text_to_peer(
         _ => "/api/localsend/v2/prepare-upload".to_string(),
     };
     let expected_fp = peer.is_https().then(|| peer.fingerprint.clone());
-    let (mut stream, _) = connect_peer(&peer.ip, peer.port, peer.is_https(), expected_fp)
+    let (mut stream, _) = connect_peer(
+        &peer.ip,
+        peer.port,
+        peer.is_https(),
+        expected_fp,
+        client_identity,
+    )
         .map_err(SendError::Protocol)?;
     let hdr = format!(
         "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1941,7 +2028,13 @@ pub fn send_text_to_peer(
                 url_encode(tok)
             );
             let expected_fp2 = peer.is_https().then(|| peer.fingerprint.clone());
-            let (mut s2, _) = connect_peer(&peer.ip, peer.port, peer.is_https(), expected_fp2)
+            let (mut s2, _) = connect_peer(
+                &peer.ip,
+                peer.port,
+                peer.is_https(),
+                expected_fp2,
+                client_identity,
+            )
                 .map_err(SendError::Protocol)?;
             let host = format_host_header(&peer.ip, peer.port);
             let up_hdr = format!(
@@ -1997,6 +2090,7 @@ pub fn send_text_to_peer(
 pub fn send_files_to_peer(
     peer: &PeerDevice,
     local_info: &LocalSendInfoDto,
+    client_identity: Option<&TlsIdentity>,
     items: &[OutgoingFileItem],
     pin: Option<&str>,
     cancel: &AtomicBool,
@@ -2036,7 +2130,13 @@ pub fn send_files_to_peer(
         _ => "/api/localsend/v2/prepare-upload".to_string(),
     };
     let expected_fp = peer.is_https().then(|| peer.fingerprint.clone());
-    let (mut stream, _) = connect_peer(&peer.ip, peer.port, peer.is_https(), expected_fp)
+    let (mut stream, _) = connect_peer(
+        &peer.ip,
+        peer.port,
+        peer.is_https(),
+        expected_fp,
+        client_identity,
+    )
         .map_err(SendError::Protocol)?;
     let hdr = format!(
         "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2109,7 +2209,7 @@ pub fn send_files_to_peer(
             );
             let expected_fp = peer.is_https().then(|| peer.fingerprint.clone());
             let (mut up_stream, _) =
-                connect_peer(&peer.ip, peer.port, peer.is_https(), expected_fp)
+                connect_peer(&peer.ip, peer.port, peer.is_https(), expected_fp, client_identity)
                     .map_err(SendError::Protocol)?;
             let host = format_host_header(&peer.ip, peer.port);
             let up_hdr = format!(
@@ -2193,7 +2293,7 @@ pub fn send_files_to_peer(
     let (bytes_done, files_done) = match upload_all() {
         Ok(res) => res,
         Err(e) => {
-            send_cancel(peer, &prep.session_id);
+            send_cancel(peer, &prep.session_id, client_identity);
             return Err(e);
         }
     };
@@ -2223,9 +2323,16 @@ pub fn send_files_to_peer(
     })
 }
 
-fn send_cancel(peer: &PeerDevice, session_id: &str) {
+fn send_cancel(peer: &PeerDevice, session_id: &str, client_identity: Option<&TlsIdentity>) {
     let expected_fp = peer.is_https().then(|| peer.fingerprint.clone());
-    if let Ok((mut s, _)) = connect_peer_timeout(&peer.ip, peer.port, peer.is_https(), expected_fp, 4) {
+    if let Ok((mut s, _)) = connect_peer_timeout(
+        &peer.ip,
+        peer.port,
+        peer.is_https(),
+        expected_fp,
+        client_identity,
+        4,
+    ) {
         let host = format_host_header(&peer.ip, peer.port);
         let req = format!(
             "POST /api/localsend/v2/cancel?sessionId={} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -2314,6 +2421,7 @@ fn parse_query_string(q: &str) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::LOCALSEND_DEFAULT_PORT;
     use std::net::Ipv4Addr;
     use crate::model::collect_files_from_path;
 
@@ -2365,6 +2473,8 @@ mod tests {
             device_model: Some("MacBook".into()),
             device_type: Some("desktop".into()),
             fingerprint: "SENDERFP1234".into(),
+            port: Some(LOCALSEND_DEFAULT_PORT),
+            protocol: Some("https".into()),
             download: false,
         };
         let mut items = collect_files_from_path(&f1).unwrap();
@@ -2372,16 +2482,33 @@ mod tests {
         // Inject traversal filename attempt to verify server sanitizes cleanly
         items[0].display_name = "../../evil_hello.txt".into();
 
+        let cli_ident = TlsIdentity::generate_ephemeral().unwrap();
         let cancel = AtomicBool::new(false);
 
         // 2. Missing/wrong PIN returns PinRequired (401); 5 failures trigger 429 lockout
-        let err = send_files_to_peer(&peer, &sender_info, &items, Some("0000"), &cancel, None)
-            .unwrap_err();
+        let err = send_files_to_peer(
+            &peer,
+            &sender_info,
+            Some(&cli_ident),
+            &items,
+            Some("0000"),
+            &cancel,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err, SendError::PinRequired);
 
         // 3. Correct PIN succeeds & writes sanitized files with verified SHA-256
-        let sent_entry =
-            send_files_to_peer(&peer, &sender_info, &items, Some("4242"), &cancel, None).unwrap();
+        let sent_entry = send_files_to_peer(
+            &peer,
+            &sender_info,
+            Some(&cli_ident),
+            &items,
+            Some("4242"),
+            &cancel,
+            None,
+        )
+        .unwrap();
         assert_eq!(sent_entry.file_count, 2);
         assert_eq!(
             std::fs::read(dl_dir.join("evil_hello.txt")).unwrap(),
@@ -2390,9 +2517,14 @@ mod tests {
         assert_eq!(std::fs::read(dl_dir.join("data.bin")).unwrap(), bin_payload);
 
         // 4. Text snippet transfer succeeds (204)
-        let txt_entry =
-            send_text_to_peer(&peer, &sender_info, "Quick LAN note\nLine 2", Some("4242"))
-                .unwrap();
+        let txt_entry = send_text_to_peer(
+            &peer,
+            &sender_info,
+            Some(&cli_ident),
+            "Quick LAN note\nLine 2",
+            Some("4242"),
+        )
+        .unwrap();
         assert_eq!(
             txt_entry.text_preview.as_deref(),
             Some("Quick LAN note\nLine 2")
@@ -2401,11 +2533,14 @@ mod tests {
         // 4b. 5 consecutive wrong PINs lock out peer IP with HTTP 429
         for _ in 0..4 {
             assert_eq!(
-                send_text_to_peer(&peer, &sender_info, "bad", Some("9999")).unwrap_err(),
+                send_text_to_peer(&peer, &sender_info, Some(&cli_ident), "bad", Some("9999"))
+                    .unwrap_err(),
                 SendError::PinRequired
             );
         }
-        let locked_err = send_text_to_peer(&peer, &sender_info, "bad", Some("9999")).unwrap_err();
+        let locked_err =
+            send_text_to_peer(&peer, &sender_info, Some(&cli_ident), "bad", Some("9999"))
+                .unwrap_err();
         assert!(matches!(locked_err, SendError::Protocol(ref s) if s.contains("429")));
 
         // 4c. Real .txt file with truncated preview must NOT take 204 shortcut (returns 200 & requires upload)
@@ -2429,7 +2564,14 @@ mod tests {
             files: trunc_files,
         })
         .unwrap();
-        let (mut st, _) = connect_peer(&peer.ip, peer.port, true, Some(peer.fingerprint.clone())).unwrap();
+        let (mut st, _) = connect_peer(
+            &peer.ip,
+            peer.port,
+            true,
+            Some(peer.fingerprint.clone()),
+            Some(&cli_ident),
+        )
+        .unwrap();
         let hdr = format!(
             "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             peer.port,
@@ -2448,7 +2590,7 @@ mod tests {
         assert_eq!(r_trunc.status, 200);
         let prep_trunc: PrepareUploadResponseDto = serde_json::from_slice(&r_trunc.body).unwrap();
         assert!(prep_trunc.files.contains_key("t1"));
-        send_cancel(&peer, &prep_trunc.session_id);
+        send_cancel(&peer, &prep_trunc.session_id, Some(&cli_ident));
 
         // 5. Switch to AskFirst and verify Decline -> 403
         let mut ask_settings = srv_settings.clone();
@@ -2469,7 +2611,13 @@ mod tests {
             }
             false
         });
-        let decline_res = send_text_to_peer(&peer_clone, &sender_clone, "Should decline", None);
+        let decline_res = send_text_to_peer(
+            &peer_clone,
+            &sender_clone,
+            Some(&cli_ident),
+            "Should decline",
+            None,
+        );
         assert_eq!(decline_res.unwrap_err(), SendError::Declined);
         assert!(decliner.join().unwrap());
 
@@ -2478,7 +2626,7 @@ mod tests {
         off_settings.receive_mode = ReceiveMode::Off;
         off_settings.pin = None;
         server.update_settings(off_settings);
-        let off_res = send_text_to_peer(&peer, &sender_info, "While off", None);
+        let off_res = send_text_to_peer(&peer, &sender_info, Some(&cli_ident), "While off", None);
         assert_eq!(off_res.unwrap_err(), SendError::Declined);
 
         server.stop();
@@ -2514,12 +2662,13 @@ mod tests {
         )
         .unwrap();
 
+        let cli_id = TlsIdentity::generate_ephemeral().unwrap();
         let local_ann = AnnouncementDto {
             alias: "RenkuOS".into(),
             version: crate::model::LOCALSEND_PROTOCOL_VERSION.into(),
             device_model: Some("RenkuOS".into()),
             device_type: Some("desktop".into()),
-            fingerprint: "B".repeat(64),
+            fingerprint: cli_id.fingerprint.clone(),
             port: 53317,
             protocol: "https".into(),
             download: false,
@@ -2530,6 +2679,7 @@ mod tests {
         let discovered = register_with_peer_https(
             "127.0.0.1",
             https_srv.local_addr.port(),
+            Some(&cli_id),
             &local_ann,
             Duration::from_secs(2),
             Duration::from_secs(3),
@@ -2550,7 +2700,7 @@ mod tests {
         }
         let reg = registered_on_server.expect("server must receive PeerRegistered");
         assert_eq!(reg.alias, "RenkuOS");
-        assert_eq!(reg.fingerprint, "B".repeat(64));
+        assert_eq!(reg.fingerprint, cli_id.fingerprint);
 
         // 2. Own fingerprint is rejected with RegisterError::SelfDevice
         let mut self_ann = local_ann.clone();
@@ -2559,6 +2709,7 @@ mod tests {
             register_with_peer_https(
                 "127.0.0.1",
                 https_srv.local_addr.port(),
+                Some(&srv_id),
                 &self_ann,
                 Duration::from_secs(2),
                 Duration::from_secs(3),
@@ -2572,6 +2723,7 @@ mod tests {
                 https_srv.local_addr.port(),
                 true,
                 Some(&srv_id.fingerprint),
+                Some(&srv_id),
             )
             .is_err()
         );
@@ -2594,6 +2746,7 @@ mod tests {
             register_with_peer_https(
                 "127.0.0.1",
                 http_srv.local_addr.port(),
+                Some(&cli_id),
                 &local_ann,
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -2606,9 +2759,12 @@ mod tests {
             http_srv.local_addr.port(),
             false,
             None,
+            None,
             &local_ann,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
+            PeerTimeouts {
+                connect: Duration::from_secs(2),
+                io: Duration::from_secs(2),
+            },
         )
         .unwrap();
         assert_eq!(explicit_http.alias, "PlainHttpPeer");
@@ -2637,9 +2793,12 @@ mod tests {
             tarpit_port,
             false,
             None,
+            None,
             &local_ann,
-            Duration::from_secs(1),
-            Duration::from_millis(350),
+            PeerTimeouts {
+                connect: Duration::from_secs(1),
+                io: Duration::from_millis(350),
+            },
         );
         let elapsed = started.elapsed();
         assert!(slow_res.is_err());
@@ -2649,6 +2808,141 @@ mod tests {
         );
         let _ = tarpit_thread.join();
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_upload_peer_registration_requires_validation_consent_and_https_fp() {
+        let base = std::env::temp_dir().join(format!(
+            "renku_drop_prep_reg_{}_{}",
+            std::process::id(),
+            random_hex(6).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let srv_id = TlsIdentity::generate_ephemeral().unwrap();
+        let cli_id = TlsIdentity::generate_ephemeral().unwrap();
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<ServerEvent>(32);
+        let server = start_drop_server(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            srv_id.clone(),
+            DropSettings {
+                alias: "Receiver".into(),
+                receive_mode: ReceiveMode::AskFirst,
+                pin: None,
+                download_dir: base.clone(),
+                port: 0,
+            },
+            true,
+            ev_tx,
+        )
+        .unwrap();
+        let peer = probe_peer_info("127.0.0.1", server.local_addr.port(), true).unwrap();
+
+        // 1. Invalid empty-files prepare-upload (HTTP 400) must NOT register peer
+        let bad_body = serde_json::to_vec(&PrepareUploadRequestDto {
+            info: LocalSendInfoDto {
+                alias: "Flooder".into(),
+                version: LOCALSEND_PROTOCOL_VERSION.into(),
+                device_model: Some("Bot".into()),
+                device_type: Some("desktop".into()),
+                fingerprint: "D".repeat(64),
+                port: Some(53317),
+                protocol: Some("https".into()),
+                download: false,
+            },
+            files: BTreeMap::new(),
+        })
+        .unwrap();
+        let (mut st, _) = connect_peer(
+            &peer.ip,
+            peer.port,
+            true,
+            Some(peer.fingerprint.clone()),
+            Some(&cli_id),
+        )
+        .unwrap();
+        let hdr = format!(
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            peer.port,
+            bad_body.len()
+        );
+        st.write_all(hdr.as_bytes()).unwrap();
+        st.write_all(&bad_body).unwrap();
+        st.flush().unwrap();
+        let r400 = read_http_response(
+            &mut st,
+            MAX_HTTP_HEADER_BYTES,
+            16 * 1024,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(r400.status, 400);
+        assert!(ev_rx.try_recv().is_err());
+
+        // 2. Declined offer (HTTP 403) must NOT register peer
+        let valid_sender = LocalSendInfoDto {
+            alias: "GoodPhone".into(),
+            version: LOCALSEND_PROTOCOL_VERSION.into(),
+            device_model: Some("iPhone".into()),
+            device_type: Some("mobile".into()),
+            fingerprint: cli_id.fingerprint.clone(),
+            port: Some(53317),
+            protocol: Some("https".into()),
+            download: false,
+        };
+        let p_clone = peer.clone();
+        let s_clone = valid_sender.clone();
+        let c_clone = cli_id.clone();
+        let t_dec = std::thread::spawn(move || {
+            send_text_to_peer(&p_clone, &s_clone, Some(&c_clone), "Decline me", None)
+        });
+        let mut saw_reg_on_decline = false;
+        for _ in 0..10 {
+            match ev_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(ServerEvent::IncomingOffer(o)) => {
+                    let _ = o.reply_tx.send(OfferDecision::Decline);
+                    break;
+                }
+                Ok(ServerEvent::PeerRegistered(_)) => saw_reg_on_decline = true,
+                _ => {}
+            }
+        }
+        assert_eq!(t_dec.join().unwrap().unwrap_err(), SendError::Declined);
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, ServerEvent::PeerRegistered(_)) {
+                saw_reg_on_decline = true;
+            }
+        }
+        assert!(!saw_reg_on_decline, "declined offer must not register peer");
+
+        // 3. Accepted HTTPS offer with valid SHA-256 fp + port >= 1024 DOES register peer
+        let p_clone2 = peer.clone();
+        let s_clone2 = valid_sender;
+        let c_clone2 = cli_id.clone();
+        let t_acc = std::thread::spawn(move || {
+            send_text_to_peer(&p_clone2, &s_clone2, Some(&c_clone2), "Accept me", None)
+        });
+        let mut saw_reg_on_accept = false;
+        for _ in 0..10 {
+            if let Ok(ev) = ev_rx.recv_timeout(Duration::from_secs(2)) {
+                match ev {
+                    ServerEvent::IncomingOffer(o) => {
+                        let _ = o.reply_tx.send(OfferDecision::Accept);
+                    }
+                    ServerEvent::PeerRegistered(p) if p.alias == "GoodPhone" => {
+                        saw_reg_on_accept = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(t_acc.join().unwrap().is_ok());
+        assert!(saw_reg_on_accept, "accepted HTTPS offer should register peer");
+
+        server.stop();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

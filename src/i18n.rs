@@ -3,8 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use renku_drop_core::model::{read_private_file_capped, sanitize_display_text};
-use renku_kit::os_util::safe_locale_code;
+use renku_drop_core::model::{
+    detect_system_locale, read_private_file_capped, sanitize_display_text,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -67,21 +68,7 @@ impl Catalog {
 }
 
 fn detect_locale(override_code: Option<&str>) -> String {
-    if let Some(raw) = override_code {
-        let clean = safe_locale_code(raw);
-        if !clean.is_empty() {
-            return clean;
-        }
-    }
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(raw) = std::env::var(var) {
-            let clean = safe_locale_code(&raw);
-            if !clean.is_empty() {
-                return clean;
-            }
-        }
-    }
-    "en".to_string()
+    detect_system_locale(override_code)
 }
 
 pub fn parse_catkeys(raw: &str) -> HashMap<String, String> {

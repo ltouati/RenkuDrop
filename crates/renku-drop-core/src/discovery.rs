@@ -7,7 +7,8 @@ use crate::model::{
     AnnouncementDto, LOCALSEND_MULTICAST_ADDR, LOCALSEND_PROTOCOL_VERSION, PeerDevice,
     is_valid_sha256_hex, now_epoch_secs, sanitize_alias, sanitize_display_text_capped,
 };
-use crate::protocol::{register_with_peer, register_with_peer_https};
+use crate::protocol::{PeerTimeouts, register_with_peer, register_with_peer_https};
+use crate::tls::TlsIdentity;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
@@ -16,8 +17,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const LAN_SCAN_WORKERS: usize = 16;
-const LAN_SCAN_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
-const LAN_SCAN_IO_TIMEOUT: Duration = Duration::from_millis(1500);
+const LAN_SCAN_CONNECT_TIMEOUT: Duration = Duration::from_millis(450);
+const LAN_SCAN_IO_TIMEOUT: Duration = Duration::from_millis(2500);
 const LAN_SCAN_INTERVAL: Duration = Duration::from_secs(45);
 const MAX_TRACKED_REPLY_PEERS: usize = 64;
 const MULTICAST_REPLY_COOLDOWN: Duration = Duration::from_secs(2);
@@ -36,6 +37,7 @@ pub enum DiscoveryCmd {
 pub struct DiscoveryConfig {
     pub alias: String,
     pub fingerprint: String,
+    pub identity: Option<Arc<TlsIdentity>>,
     pub multicast_port: u16,
     pub server_port: u16,
     pub protocol: String,
@@ -130,11 +132,11 @@ pub fn subnet_scan_targets(local_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
 pub fn scan_targets_with_register(
     targets: Vec<Ipv4Addr>,
     port: u16,
+    client_identity: Option<Arc<TlsIdentity>>,
     local_announcement: AnnouncementDto,
     peer_tx: mpsc::SyncSender<PeerDevice>,
     stop_flag: Arc<AtomicBool>,
-    connect_timeout: Duration,
-    io_timeout: Duration,
+    timeouts: PeerTimeouts,
 ) {
     if targets.is_empty() || port == 0 {
         return;
@@ -149,6 +151,7 @@ pub fn scan_targets_with_register(
             let targets = Arc::clone(&targets);
             let cursor = Arc::clone(&cursor);
             let ann = Arc::clone(&ann);
+            let ident = client_identity.as_ref().map(Arc::clone);
             let peer_tx = peer_tx.clone();
             let stop_flag = Arc::clone(&stop_flag);
             let _ = std::thread::Builder::new()
@@ -166,9 +169,10 @@ pub fn scan_targets_with_register(
                         if let Ok(peer) = register_with_peer_https(
                             &ip_str,
                             port,
+                            ident.as_deref(),
                             &ann,
-                            connect_timeout,
-                            io_timeout,
+                            timeouts.connect,
+                            timeouts.io,
                         ) && !stop_flag.load(Ordering::Relaxed)
                         {
                             let _ = peer_tx.try_send(peer);
@@ -194,6 +198,7 @@ fn spawn_lan_scan_if_idle(
     scan_running: &Arc<AtomicBool>,
     stop_flag: &Arc<AtomicBool>,
     port: u16,
+    client_identity: Option<Arc<TlsIdentity>>,
     local_announcement: AnnouncementDto,
     peer_tx: &mpsc::SyncSender<PeerDevice>,
 ) -> bool {
@@ -223,11 +228,14 @@ fn spawn_lan_scan_if_idle(
             scan_targets_with_register(
                 targets,
                 port,
+                client_identity,
                 local_announcement,
                 tx,
                 stop,
-                LAN_SCAN_CONNECT_TIMEOUT,
-                LAN_SCAN_IO_TIMEOUT,
+                PeerTimeouts {
+                    connect: LAN_SCAN_CONNECT_TIMEOUT,
+                    io: LAN_SCAN_IO_TIMEOUT,
+                },
             );
         });
     if spawn_res.is_err() {
@@ -369,6 +377,7 @@ pub fn start_discovery(
             let (reply_tx, reply_rx) = mpsc::sync_channel::<RegisterReplyJob>(16);
             let reply_stop = Arc::clone(&stop_flag);
             let reply_peer_tx = peer_tx.clone();
+            let reply_identity = config.identity.clone();
             let _ = std::thread::Builder::new()
                 .name("renku-drop-reg-reply".to_string())
                 .spawn(move || {
@@ -384,9 +393,12 @@ pub fn start_discovery(
                                     job.port,
                                     true,
                                     job.expected_fp,
+                                    reply_identity.as_deref(),
                                     &job.announcement,
-                                    Duration::from_millis(1500),
-                                    Duration::from_secs(2),
+                                    PeerTimeouts {
+                                        connect: Duration::from_millis(1500),
+                                        io: Duration::from_secs(3),
+                                    },
                                 ) && !reply_stop.load(Ordering::Relaxed)
                                 {
                                     let _ = reply_peer_tx.try_send(peer);
@@ -399,6 +411,7 @@ pub fn start_discovery(
                 });
 
             let mut alias = config.alias;
+            let scan_identity = config.identity;
             let scan_running = Arc::new(AtomicBool::new(false));
             let mut pending_rescan = false;
             let send_udp = |announce: bool, current_alias: &str, dest: SocketAddr| {
@@ -431,6 +444,7 @@ pub fn start_discovery(
                     &scan_running,
                     &stop_flag,
                     config.multicast_port,
+                    scan_identity.clone(),
                     ann,
                     &peer_tx,
                 ) {
@@ -660,17 +674,23 @@ mod tests {
 
         let (peer_tx, peer_rx) = mpsc::sync_channel::<PeerDevice>(16);
         let stop = Arc::new(AtomicBool::new(false));
-        let ann = build_announcement("RenkuOS", &"C".repeat(64), 53317, "https", false);
+        let cli_id = Arc::new(TlsIdentity::generate_ephemeral().unwrap());
+        let srv_arc = Arc::new(srv_id.clone());
+        let ann = build_announcement("RenkuOS", &cli_id.fingerprint, 53317, "https", false);
 
+        let timeouts = PeerTimeouts {
+            connect: Duration::from_millis(500),
+            io: Duration::from_secs(2),
+        };
         // 1. Live HTTPS server is discovered and receives PeerRegistered
         scan_targets_with_register(
             vec![Ipv4Addr::LOCALHOST],
             server.local_addr.port(),
+            Some(Arc::clone(&cli_id)),
             ann.clone(),
             peer_tx.clone(),
             Arc::clone(&stop),
-            Duration::from_millis(500),
-            Duration::from_secs(2),
+            timeouts,
         );
         let found = peer_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(found.alias, "ScannedPhone");
@@ -680,7 +700,7 @@ mod tests {
         for _ in 0..10 {
             if let Ok(ServerEvent::PeerRegistered(p)) = ev_rx.recv_timeout(Duration::from_secs(1))
                 && p.alias == "RenkuOS"
-                && p.fingerprint == "C".repeat(64)
+                && p.fingerprint == cli_id.fingerprint
             {
                 got_reg = true;
                 break;
@@ -693,11 +713,11 @@ mod tests {
         scan_targets_with_register(
             vec![Ipv4Addr::LOCALHOST],
             server.local_addr.port(),
+            Some(srv_arc),
             self_ann,
             peer_tx.clone(),
             Arc::clone(&stop),
-            Duration::from_millis(500),
-            Duration::from_secs(2),
+            timeouts,
         );
         assert!(peer_rx.try_recv().is_err());
 
@@ -706,11 +726,11 @@ mod tests {
         scan_targets_with_register(
             vec![Ipv4Addr::LOCALHOST],
             server.local_addr.port(),
+            Some(cli_id),
             ann,
             peer_tx,
             Arc::clone(&stop),
-            Duration::from_millis(500),
-            Duration::from_secs(2),
+            timeouts,
         );
         assert!(peer_rx.try_recv().is_err());
 

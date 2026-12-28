@@ -20,11 +20,27 @@ use std::sync::{Arc, OnceLock};
 
 const MAX_KEY_OR_CERT_BYTES: u64 = 16 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TlsIdentity {
     pub cert_der: Vec<u8>,
     pub key_pkcs8_der: Vec<u8>,
     pub fingerprint: String,
+}
+
+impl std::fmt::Debug for TlsIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsIdentity")
+            .field("cert_der_len", &self.cert_der.len())
+            .field("key_pkcs8_der", &"<redacted>")
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
+}
+
+impl Drop for TlsIdentity {
+    fn drop(&mut self) {
+        self.key_pkcs8_der.zeroize();
+    }
 }
 
 impl TlsIdentity {
@@ -168,6 +184,13 @@ impl ServerCertVerifier for LocalSendCertVerifier {
 pub fn build_client_config(
     expected_fingerprint: Option<String>,
 ) -> Result<(Arc<ClientConfig>, Arc<OnceLock<String>>), String> {
+    build_client_config_with_identity(expected_fingerprint, None)
+}
+
+pub fn build_client_config_with_identity(
+    expected_fingerprint: Option<String>,
+    client_identity: Option<&TlsIdentity>,
+) -> Result<(Arc<ClientConfig>, Arc<OnceLock<String>>), String> {
     let provider = Arc::new(rustls_rustcrypto::provider());
     let observed = Arc::new(OnceLock::new());
     let verifier = Arc::new(LocalSendCertVerifier {
@@ -175,12 +198,20 @@ pub fn build_client_config(
         observed_fingerprint: Arc::clone(&observed),
         provider: Arc::clone(&provider),
     });
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("failed to build client TLS config: {e}"))?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier);
+    let cfg = if let Some(ident) = client_identity {
+        let cert = CertificateDer::from(ident.cert_der.clone());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ident.key_pkcs8_der.clone()));
+        builder
+            .with_client_auth_cert(vec![cert], key)
+            .map_err(|e| format!("invalid client certificate/key: {e}"))?
+    } else {
+        builder.with_no_client_auth()
+    };
     Ok((Arc::new(cfg), observed))
 }
 
@@ -365,6 +396,140 @@ mod tests {
         let conn3 = rustls::ClientConnection::new(cli_empty, server_name).unwrap();
         let mut stream3 = rustls::StreamOwned::new(conn3, sock3);
         assert!(stream3.write_all(b"ping").is_err() || stream3.read_exact(&mut reply).is_err());
+
+        let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn client_presents_self_signed_mtls_certificate_when_server_requests_cert() {
+        use rustls::DistinguishedName;
+        use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+
+        #[derive(Debug)]
+        struct RequireAnyClientCert {
+            seen_fp: Arc<OnceLock<String>>,
+            provider: Arc<CryptoProvider>,
+        }
+
+        impl ClientCertVerifier for RequireAnyClientCert {
+            fn root_hint_subjects(&self) -> &[DistinguishedName] {
+                &[]
+            }
+
+            fn verify_client_cert(
+                &self,
+                end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _now: UnixTime,
+            ) -> Result<ClientCertVerified, TlsError> {
+                let _ = self.seen_fp.set(sha256_fingerprint_hex(end_entity.as_ref()));
+                Ok(ClientCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, TlsError> {
+                verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, TlsError> {
+                verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                self.provider
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+
+            fn client_auth_mandatory(&self) -> bool {
+                true
+            }
+        }
+
+        let srv_ident = TlsIdentity::generate_ephemeral().unwrap();
+        let cli_ident = TlsIdentity::generate_ephemeral().unwrap();
+        let seen_client_fp = Arc::new(OnceLock::new());
+        let provider = Arc::new(rustls_rustcrypto::provider());
+        let verifier = Arc::new(RequireAnyClientCert {
+            seen_fp: Arc::clone(&seen_client_fp),
+            provider: Arc::clone(&provider),
+        });
+        let srv_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![CertificateDer::from(srv_ident.cert_der.clone())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                        srv_ident.key_pkcs8_der.clone(),
+                    )),
+                )
+                .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().unwrap();
+                let conn = rustls::ServerConnection::new(Arc::clone(&srv_cfg)).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, sock);
+                let mut buf = [0u8; 4];
+                if stream.read_exact(&mut buf).is_ok() {
+                    let _ = stream.write_all(b"mtls");
+                }
+            }
+        });
+
+        let server_name = ServerName::try_from("localhost").unwrap();
+
+        // 1. Without client identity -> server rejects with CertificateRequired (reproduces iOS LocalSend)
+        let (no_cert_cfg, _) = build_client_config_with_identity(None, None).unwrap();
+        let sock1 = TcpStream::connect(addr).unwrap();
+        let conn1 = rustls::ClientConnection::new(no_cert_cfg, server_name.clone()).unwrap();
+        let mut s1 = rustls::StreamOwned::new(conn1, sock1);
+        let mut reply = [0u8; 4];
+        let _ = s1.write_all(b"ping");
+        assert!(s1.read_exact(&mut reply).is_err());
+
+        // 2. With client identity -> mTLS handshake succeeds and server observes exact client fingerprint
+        let (mtls_cfg, observed_srv) =
+            build_client_config_with_identity(Some(srv_ident.fingerprint.clone()), Some(&cli_ident))
+                .unwrap();
+        let sock2 = TcpStream::connect(addr).unwrap();
+        let conn2 = rustls::ClientConnection::new(mtls_cfg, server_name).unwrap();
+        let mut s2 = rustls::StreamOwned::new(conn2, sock2);
+        s2.write_all(b"ping").unwrap();
+        s2.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"mtls");
+        assert_eq!(
+            observed_srv.get().map(String::as_str),
+            Some(srv_ident.fingerprint.as_str())
+        );
+        assert_eq!(
+            seen_client_fp.get().map(String::as_str),
+            Some(cli_ident.fingerprint.as_str())
+        );
 
         let _ = srv_handle.join();
     }

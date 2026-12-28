@@ -134,6 +134,10 @@ pub struct LocalSendInfoDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_type: Option<String>,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
     #[serde(default)]
     pub download: bool,
 }
@@ -335,6 +339,128 @@ pub fn default_device_alias() -> String {
         }
     }
     "RenkuOS".to_string()
+}
+
+/// Parse the primary preferred language tag (e.g. `"fr_FR"` -> `"fr"`) from Haiku's
+/// flattened `BMessage` (`HMF1`) file `/boot/home/config/settings/Locale settings`.
+///
+/// Walks the 68-byte HMF1 message header and 24-byte `field_header` records using checked
+/// arithmetic so earlier string fields cannot produce false substring matches.
+pub fn parse_haiku_locale_settings(bytes: &[u8]) -> Option<String> {
+    const HEADER_LEN: usize = 68;
+    const FIELD_HDR_LEN: usize = 24;
+    const FLAG_VALID: u16 = 0x0001;
+    const FLAG_FIXED_SIZE: u16 = 0x0002;
+    const B_STRING_TYPE_LE: [u8; 4] = *b"RTSC"; // 'CSTR' in little-endian
+
+    if bytes.len() < HEADER_LEN || bytes.len() > 64 * 1024 || &bytes[0..4] != b"HMF1" {
+        return None;
+    }
+    let data_size = u32::from_le_bytes(bytes[36..40].try_into().ok()?) as usize;
+    let field_count = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize;
+    let fields_end = HEADER_LEN.checked_add(field_count.checked_mul(FIELD_HDR_LEN)?)?;
+    let total_end = fields_end.checked_add(data_size)?;
+    if total_end > bytes.len() {
+        return None;
+    }
+    let data = &bytes[fields_end..total_end];
+
+    for idx in 0..field_count {
+        let fh_start = HEADER_LEN + idx * FIELD_HDR_LEN;
+        let fh = &bytes[fh_start..fh_start + FIELD_HDR_LEN];
+        let flags = u16::from_le_bytes(fh[0..2].try_into().ok()?);
+        let name_len = u16::from_le_bytes(fh[2..4].try_into().ok()?) as usize;
+        let type_code = &fh[4..8];
+        let count = u32::from_le_bytes(fh[8..12].try_into().ok()?);
+        let field_data_size = u32::from_le_bytes(fh[12..16].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(fh[16..20].try_into().ok()?) as usize;
+
+        if (flags & FLAG_VALID) == 0
+            || (flags & FLAG_FIXED_SIZE) != 0
+            || type_code != B_STRING_TYPE_LE
+            || count == 0
+        {
+            continue;
+        }
+        let name_end = offset.checked_add(name_len)?;
+        let name_bytes = data.get(offset..name_end)?;
+        if name_bytes != b"language\0" {
+            continue;
+        }
+        let field_end = name_end.checked_add(field_data_size)?;
+        let field_data = data.get(name_end..field_end)?;
+        if field_data.len() < 4 {
+            return None;
+        }
+        let str_len = u32::from_le_bytes(field_data[0..4].try_into().ok()?) as usize;
+        if !(2..=64).contains(&str_len) {
+            return None;
+        }
+        let raw = field_data.get(4..4 + str_len)?;
+        if *raw.last()? != 0 {
+            return None;
+        }
+        let text = std::str::from_utf8(&raw[..str_len - 1]).ok()?;
+        return normalize_locale_tag(text);
+    }
+    None
+}
+
+/// Normalize an untrusted locale string (`fr_FR.UTF-8`, `ja-JP`) to a lowercase 2–3 letter
+/// ASCII language code (`"fr"`, `"ja"`), rejecting traversal or non-ASCII input.
+pub fn normalize_locale_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("C") || trimmed.eq_ignore_ascii_case("POSIX") {
+        return None;
+    }
+    let primary = trimmed
+        .split(['_', '-', '.', '@'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if (2..=3).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_lowercase()) {
+        Some(primary)
+    } else {
+        None
+    }
+}
+
+/// Detect the active system language code.
+/// On Haiku/RenkuOS, prefers `~/config/settings/Locale settings` over boot-time
+/// `LC_MESSAGES`/`LANG` so live Locale preflet changes take effect without rebooting.
+pub fn detect_system_locale(override_code: Option<&str>) -> String {
+    if let Some(code) = override_code.and_then(normalize_locale_tag) {
+        return code;
+    }
+    if let Ok(raw) = std::env::var("LC_ALL")
+        && let Some(code) = normalize_locale_tag(&raw)
+    {
+        return code;
+    }
+    if cfg!(target_os = "haiku") {
+        let haiku_locale_file = home_dir().join("config/settings/Locale settings");
+        if let Ok(bytes) = read_private_file_capped(&haiku_locale_file, 64 * 1024)
+            && let Some(code) = parse_haiku_locale_settings(&bytes)
+        {
+            return code;
+        }
+    }
+    for var in ["LC_MESSAGES", "LANG"] {
+        if let Ok(raw) = std::env::var(var)
+            && let Some(code) = normalize_locale_tag(&raw)
+        {
+            return code;
+        }
+    }
+    if !cfg!(target_os = "haiku") {
+        let haiku_locale_file = home_dir().join("config/settings/Locale settings");
+        if let Ok(bytes) = read_private_file_capped(&haiku_locale_file, 64 * 1024)
+            && let Some(code) = parse_haiku_locale_settings(&bytes)
+        {
+            return code;
+        }
+    }
+    "en".to_string()
 }
 
 pub fn safe_ui_scale(plain_font_size: f32) -> f32 {
@@ -873,5 +999,66 @@ mod tests {
         assert_eq!(v["deviceType"], "desktop");
         assert_eq!(v["port"], 53317);
         assert_eq!(v["announce"], true);
+
+        // PrepareUploadRequestDto.info must include port and protocol for iOS LocalSend v2.2
+        let info = LocalSendInfoDto {
+            alias: "RenkuOS".into(),
+            version: LOCALSEND_PROTOCOL_VERSION.into(),
+            device_model: Some("RenkuOS".into()),
+            device_type: Some("desktop".into()),
+            fingerprint: "ABCDEF".into(),
+            port: Some(53317),
+            protocol: Some("https".into()),
+            download: false,
+        };
+        let iv: serde_json::Value = serde_json::to_value(&info).unwrap();
+        assert_eq!(iv["port"], 53317);
+        assert_eq!(iv["protocol"], "https");
+    }
+
+    #[test]
+    fn parses_haiku_locale_settings_hmf1_and_rejects_malformed() {
+        fn build_hmf1(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+            let mut data = Vec::new();
+            let mut fhs = Vec::new();
+            for (name_nul, val_nul) in fields {
+                let offset = data.len() as u32;
+                data.extend_from_slice(name_nul);
+                let val_len = val_nul.len() as u32;
+                data.extend_from_slice(&val_len.to_le_bytes());
+                data.extend_from_slice(val_nul);
+                let field_data_size = 4u32 + val_len;
+                fhs.extend_from_slice(&1u16.to_le_bytes()); // FLAG_VALID
+                fhs.extend_from_slice(&(name_nul.len() as u16).to_le_bytes());
+                fhs.extend_from_slice(b"RTSC"); // B_STRING_TYPE
+                fhs.extend_from_slice(&1u32.to_le_bytes()); // count
+                fhs.extend_from_slice(&field_data_size.to_le_bytes());
+                fhs.extend_from_slice(&offset.to_le_bytes());
+                fhs.extend_from_slice(&u32::MAX.to_le_bytes()); // next_field
+            }
+            let mut msg = vec![0u8; 68];
+            msg[0..4].copy_from_slice(b"HMF1");
+            msg[36..40].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            msg[40..44].copy_from_slice(&(fields.len() as u32).to_le_bytes());
+            msg.extend_from_slice(&fhs);
+            msg.extend_from_slice(&data);
+            msg
+        }
+
+        // Decoy earlier field ending in "language\0" must NOT fool the HMF1 header parser
+        let hmf = build_hmf1(&[
+            (b"dateFormat\0", b"custom_language\0"),
+            (b"language\0", b"fr_FR\0"),
+        ]);
+        assert_eq!(parse_haiku_locale_settings(&hmf).as_deref(), Some("fr"));
+
+        // Invalid magic rejected
+        assert!(parse_haiku_locale_settings(b"NOPElanguage\0\x06\0\0\0fr_FR\0").is_none());
+        // Traversal rejected
+        let evil = build_hmf1(&[(b"language\0", b"../../etc/pw\0")]);
+        assert!(parse_haiku_locale_settings(&evil).is_none());
+        // POSIX/C treated as unset so Haiku Locale settings can take over
+        assert!(normalize_locale_tag("C.UTF-8").is_none());
+        assert_eq!(normalize_locale_tag("ja_JP.UTF-8").as_deref(), Some("ja"));
     }
 }
