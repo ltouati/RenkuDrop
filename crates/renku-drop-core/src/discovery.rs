@@ -657,7 +657,7 @@ mod tests {
 
         let srv_id = TlsIdentity::generate_ephemeral().unwrap();
         let (ev_tx, ev_rx) = mpsc::sync_channel::<ServerEvent>(16);
-        let server = start_drop_server(
+        let mut server = start_drop_server(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             srv_id.clone(),
             DropSettings {

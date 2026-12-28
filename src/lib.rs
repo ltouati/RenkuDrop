@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod background;
 pub mod i18n;
 pub mod menus;
 pub mod snippet_editor;

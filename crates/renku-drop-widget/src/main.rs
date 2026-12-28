@@ -54,23 +54,12 @@ fn ensure_drop_running_if_present() {
     if !is_regular_file_nofollow(app) {
         return;
     }
-    let ps_bin = Path::new("/bin/ps");
-    if is_regular_file_nofollow(ps_bin)
-        && let Ok(out) = Command::new(ps_bin)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if let Some(cmd) = line.split_whitespace().next()
-                && (cmd == "/boot/system/apps/Drop" || cmd.ends_with("/renku-drop"))
-            {
-                return;
-            }
-        }
-    }
+    // Always spawn headless `--background` without relying on a racy `ps` check:
+    // if Drop (GUI or background) already owns port 53317, the new `--background`
+    // process exits quietly; if a previous instance is shutting down after rapid
+    // QuickSave -> Off -> AskFirst toggling, it retries cleanly and takes over.
     let _ = Command::new(app)
+        .arg("--background")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

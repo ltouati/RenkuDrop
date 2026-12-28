@@ -8,6 +8,7 @@ mod ui;
 use crate::ui::{DropLaunchConfig, DropView};
 use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_renku::RenkuPlatform;
+use renku_drop::background::{BackgroundConfig, run_background_receiver};
 use renku_drop::i18n::{APP_SIGNATURE, Catalog};
 use renku_drop_core::model::{default_settings_dir, safe_ui_scale};
 use renku_kit::HaikuTheme;
@@ -17,6 +18,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut force_dark: Option<bool> = None;
+    let mut background_mode = false;
     let mut locale_override: Option<String> = None;
     let mut settings_dir: Option<PathBuf> = None;
     let mut download_dir_override: Option<PathBuf> = None;
@@ -29,6 +31,7 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "--dark" => force_dark = Some(true),
             "--light" => force_dark = Some(false),
+            "--background" => background_mode = true,
             "--plain-http" => use_https = false,
             "--locale" => {
                 if let Some(v) = args.get(i + 1) {
@@ -58,7 +61,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: renku-drop [--dark|--light] [--locale CODE] [--port PORT] [FILES...]"
+                    "Usage: renku-drop [--background] [--dark|--light] [--locale CODE] [--port PORT] [FILES...]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -70,13 +73,38 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    let is_custom_env =
+        settings_dir.is_some() || download_dir_override.is_some() || port_override.is_some();
+    let resolved_settings_dir = settings_dir.unwrap_or_else(default_settings_dir);
+
+    if background_mode {
+        return match run_background_receiver(
+            BackgroundConfig {
+                settings_dir: resolved_settings_dir,
+                download_dir_override,
+                port_override,
+                use_https,
+                locale_override,
+            },
+            None,
+            None,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("RenkuDrop background receiver failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let catalog = Catalog::load(locale_override.as_deref());
     let title = catalog.tr("Drop").to_string();
     let launch_cfg = DropLaunchConfig {
-        settings_dir: settings_dir.unwrap_or_else(default_settings_dir),
+        settings_dir: resolved_settings_dir,
         download_dir_override,
         port_override,
         use_https,
+        allow_bg_handoff: !is_custom_env,
         initial_files,
     };
 

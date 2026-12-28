@@ -175,7 +175,7 @@ resource app_flags B_SINGLE_LAUNCH;
 resource app_version {{
 \tmajor  = 0,
 \tmiddle = 1,
-\tminor  = 2,
+\tminor  = 3,
 \tvariety = B_APPV_FINAL,
 \tinternal = 0,
 \tshort_info = "Drop",

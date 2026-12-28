@@ -3,6 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use renku_drop::background::{
+    file_change_sig, format_short_fingerprint, signal_gui_takeover,
+    spawn_background_receiver_if_present,
+};
 use renku_drop::i18n::Catalog;
 use renku_drop::menus::{DropCmd, DropMenuState, DropTab, build_drop_menus};
 use renku_drop::snippet_editor::{SnippetBuffer, VisualRow, wrap_line_visual_rows};
@@ -39,7 +43,6 @@ use renku_kit::{
     renku_vertical_scrollbar,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,6 +132,7 @@ pub struct DropLaunchConfig {
     pub download_dir_override: Option<PathBuf>,
     pub port_override: Option<u16>,
     pub use_https: bool,
+    pub allow_bg_handoff: bool,
     pub initial_files: Vec<PathBuf>,
 }
 
@@ -144,6 +148,7 @@ pub struct DropView {
     identity: Arc<TlsIdentity>,
     active_port: u16,
     use_https: bool,
+    allow_bg_handoff: bool,
     server_listening: bool,
     server_handle: Option<DropServerHandle>,
     discovery_handle: Option<DiscoveryHandle>,
@@ -193,8 +198,11 @@ impl Drop for DropView {
         if let Some(h) = self.discovery_handle.take() {
             h.stop();
         }
-        if let Some(s) = self.server_handle.take() {
+        if let Some(mut s) = self.server_handle.take() {
             s.stop();
+        }
+        if self.allow_bg_handoff && self.settings.receive_mode.is_accepting() {
+            spawn_background_receiver_if_present();
         }
     }
 }
@@ -216,14 +224,12 @@ impl DropView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let mut settings = DropSettings::load_from_dir(&cfg.settings_dir);
+        let mut settings = DropSettings::load_from_dir(&cfg.settings_dir).sanitized();
         if let Some(dl) = cfg.download_dir_override {
             settings.download_dir = dl;
         }
-        if let Some(p) = cfg.port_override {
-            settings.port = p;
-        }
-        settings = settings.sanitized();
+        // Preserve explicit `port_override` (including `Some(0)`) without `sanitized()` clobbering 0 -> 53317.
+        let desired_port = cfg.port_override.unwrap_or(settings.port);
         let settings_sig = file_change_sig(&cfg.settings_dir.join("settings.json"));
 
         let history = load_history(&cfg.settings_dir);
@@ -239,16 +245,27 @@ impl DropView {
         let (peer_tx, peer_rx) = mpsc::sync_channel::<PeerDevice>(256);
         let (send_progress_tx, send_progress_rx) = mpsc::channel::<TransferProgress>();
 
-        let desired_port = settings.port;
+        // Ask any running headless `--background` receiver to yield port 53317 before we bind.
+        // Re-signal every few attempts so a concurrently starting `--background` cannot miss it.
         let bind_primary = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), desired_port);
-        let server_res = start_drop_server(
-            bind_primary,
-            (*identity).clone(),
-            settings.clone(),
-            cfg.use_https,
-            server_tx.clone(),
-        )
-        .or_else(|_| {
+        let mut server_res = Err(String::new());
+        for attempt in 0..10 {
+            if attempt % 3 == 0 {
+                signal_gui_takeover(&cfg.settings_dir);
+            }
+            server_res = start_drop_server(
+                bind_primary,
+                (*identity).clone(),
+                settings.clone(),
+                cfg.use_https,
+                server_tx.clone(),
+            );
+            if server_res.is_ok() || attempt == 9 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let server_res = server_res.or_else(|_| {
             start_drop_server(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
                 (*identity).clone(),
@@ -323,6 +340,7 @@ impl DropView {
             identity,
             active_port,
             use_https: cfg.use_https,
+            allow_bg_handoff: cfg.allow_bg_handoff,
             server_listening,
             server_handle,
             discovery_handle,
@@ -453,12 +471,7 @@ impl DropView {
     }
 
     fn short_local_fingerprint(&self) -> String {
-        let p: String = self.fingerprint.chars().take(8).collect();
-        if p.len() == 8 {
-            format!("{}-{}", &p[0..4], &p[4..8])
-        } else {
-            p
-        }
+        format_short_fingerprint(&self.fingerprint)
     }
 
     fn persist_settings(&mut self) {
@@ -717,6 +730,13 @@ impl DropView {
                 view.active_progress = None;
                 match res {
                     Ok(entry) => {
+                        clear_completed_payload(
+                            &mut view.queue,
+                            &mut view.queue_scroll.offset,
+                            &mut view.snippet,
+                            &mut view.snippet_scroll_row,
+                            &kind,
+                        );
                         view.record_history(entry);
                         view.set_toast(ok_msg, cx);
                     }
@@ -3673,14 +3693,6 @@ fn scroll_delta_lines(delta: &ScrollDelta) -> isize {
     }
 }
 
-fn file_change_sig(path: &Path) -> Option<(SystemTime, u64, u64)> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    Some((meta.modified().ok()?, meta.len(), meta.ino()))
-}
-
 fn open_in_tracker(dir: &Path) {
     if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
         return;
@@ -3789,6 +3801,33 @@ fn run_filepanel(title: &str, default_dir: &Path, folders_only: bool) -> Vec<Pat
     parse_filepanel_stdout(&buf)
 }
 
+fn clear_completed_payload(
+    queue: &mut Vec<OutgoingFileItem>,
+    queue_scroll_offset: &mut usize,
+    snippet: &mut SnippetBuffer,
+    snippet_scroll_row: &mut usize,
+    kind: &PendingSendKind,
+) {
+    match kind {
+        PendingSendKind::Files(sent_items) => {
+            let sent_ids: std::collections::HashSet<&str> =
+                sent_items.iter().map(|it| it.id.as_str()).collect();
+            queue.retain(|it| !sent_ids.contains(it.id.as_str()));
+            if queue.is_empty() {
+                *queue_scroll_offset = 0;
+            } else {
+                *queue_scroll_offset = (*queue_scroll_offset).min(queue.len() - 1);
+            }
+        }
+        PendingSendKind::Text(sent_text) => {
+            if snippet.text() == *sent_text {
+                snippet.clear();
+                *snippet_scroll_row = 0;
+            }
+        }
+    }
+}
+
 fn upsert_peer_into(peers: &mut Vec<PeerDevice>, own_fingerprint: &str, peer: PeerDevice) {
     if peer.fingerprint.is_empty()
         || peer.port == 0
@@ -3885,5 +3924,58 @@ mod tests {
         upsert_peer_into(&mut peers, &own_fp, make_peer("iPhone", &peer_fp, "http"));
         assert_eq!(peers.len(), 1);
         assert!(peers[0].is_https());
+    }
+
+    #[test]
+    fn clear_completed_payload_removes_only_sent_files_or_matching_snippet() {
+        let make_item = |id: &str, name: &str| OutgoingFileItem {
+            id: id.into(),
+            path: PathBuf::from(format!("/boot/home/Downloads/{name}")),
+            display_name: name.into(),
+            size: 42,
+            mime_type: "text/plain".into(),
+        };
+        let sent_a = make_item("id_a", "a.txt");
+        let added_later = make_item("id_b", "b.txt");
+        let mut queue = vec![sent_a.clone(), added_later.clone()];
+        let mut q_scroll = 1usize;
+        let mut snippet = SnippetBuffer::new("keep me");
+        let mut s_scroll = 0usize;
+
+        // File send completion removes sent_a, keeps added_later, preserves snippet
+        clear_completed_payload(
+            &mut queue,
+            &mut q_scroll,
+            &mut snippet,
+            &mut s_scroll,
+            &PendingSendKind::Files(vec![sent_a]),
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, "id_b");
+        assert_eq!(q_scroll, 0);
+        assert_eq!(snippet.text(), "keep me");
+
+        // Text send completion clears matching snippet and monotonically bumps rev
+        let rev_before = snippet.rev;
+        clear_completed_payload(
+            &mut queue,
+            &mut q_scroll,
+            &mut snippet,
+            &mut s_scroll,
+            &PendingSendKind::Text("keep me".into()),
+        );
+        assert!(snippet.text().is_empty());
+        assert!(snippet.rev > rev_before);
+
+        // Text send completion does NOT wipe newly typed text
+        snippet = SnippetBuffer::new("newly typed");
+        clear_completed_payload(
+            &mut queue,
+            &mut q_scroll,
+            &mut snippet,
+            &mut s_scroll,
+            &PendingSendKind::Text("old sent text".into()),
+        );
+        assert_eq!(snippet.text(), "newly typed");
     }
 }

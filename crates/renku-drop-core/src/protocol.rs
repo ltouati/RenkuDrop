@@ -458,6 +458,7 @@ pub struct DropServerHandle {
     pub use_https: bool,
     coord_tx: mpsc::Sender<CoordMsg>,
     stop: Arc<AtomicBool>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DropServerHandle {
@@ -465,9 +466,12 @@ impl DropServerHandle {
         let _ = self.coord_tx.send(CoordMsg::UpdateSettings(settings));
     }
 
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.coord_tx.send(CoordMsg::Stop);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -514,7 +518,7 @@ pub fn start_drop_server(
     let fp_clone = fingerprint.clone();
     let coord_clone = coord_tx.clone();
 
-    std::thread::Builder::new()
+    let accept_thread = std::thread::Builder::new()
         .name("renku-drop-server".to_string())
         .spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
@@ -541,10 +545,10 @@ pub fn start_drop_server(
                             });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(Duration::from_millis(25));
                     }
                     Err(_) => {
-                        std::thread::sleep(Duration::from_millis(50));
+                        std::thread::sleep(Duration::from_millis(25));
                     }
                 }
             }
@@ -557,6 +561,7 @@ pub fn start_drop_server(
         use_https,
         coord_tx,
         stop,
+        accept_thread: Some(accept_thread),
     })
 }
 
@@ -2453,7 +2458,7 @@ mod tests {
             port: 0,
         };
         let (ev_tx, ev_rx) = mpsc::sync_channel::<ServerEvent>(64);
-        let server = start_drop_server(
+        let mut server = start_drop_server(
             "127.0.0.1:0".parse().unwrap(),
             srv_ident.clone(),
             srv_settings.clone(),
@@ -2653,7 +2658,7 @@ mod tests {
             port: 0,
         };
         let (ev_tx, ev_rx) = mpsc::sync_channel::<ServerEvent>(32);
-        let https_srv = start_drop_server(
+        let mut https_srv = start_drop_server(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             srv_id.clone(),
             srv_settings.clone(),
@@ -2731,7 +2736,7 @@ mod tests {
 
         // 3. HTTPS-only register NEVER silently downgrades to a plain-HTTP peer
         let (ev_tx2, _ev_rx2) = mpsc::sync_channel::<ServerEvent>(32);
-        let http_srv = start_drop_server(
+        let mut http_srv = start_drop_server(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             srv_id.clone(),
             DropSettings {
@@ -2824,7 +2829,7 @@ mod tests {
         let srv_id = TlsIdentity::generate_ephemeral().unwrap();
         let cli_id = TlsIdentity::generate_ephemeral().unwrap();
         let (ev_tx, ev_rx) = mpsc::sync_channel::<ServerEvent>(32);
-        let server = start_drop_server(
+        let mut server = start_drop_server(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             srv_id.clone(),
             DropSettings {
