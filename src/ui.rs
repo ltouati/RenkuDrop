@@ -8,14 +8,18 @@ use renku_drop::background::{
     spawn_background_receiver_if_present,
 };
 use renku_drop::i18n::Catalog;
+use renku_drop::icons::{
+    DeviceIconKind, FallbackFileIconKind, device_icon_image, fallback_file_icon_image,
+    sonar_rings_image,
+};
 use renku_drop::menus::{DropCmd, DropMenuState, DropTab, build_drop_menus};
 use renku_drop::snippet_editor::{SnippetBuffer, VisualRow, wrap_line_visual_rows};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StatefulInteractiveElement, Styled, TextRun, Window, div, px, rgb, rgba,
+    App, BoxShadow, ClipboardItem, Context, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, Window, div, img, point, px, rgb, rgba,
 };
 use renku_drop_core::discovery::{
     DiscoveryConfig, DiscoveryHandle, build_announcement, detect_local_ipv4, start_discovery,
@@ -37,10 +41,10 @@ use renku_drop_core::protocol::{
 use renku_drop_core::tls::TlsIdentity;
 use renku_kit::animation::{Motion, RenkuAnimateExt};
 use renku_kit::{
-    DialogAction, DialogSpec, HaikuTheme, MenuBarState, MenuItem, ScrollBarState,
-    menu_dropdown_width, renku_dialog_modal_animated, renku_menu_bar_backdrop,
-    renku_menu_bar_height, renku_menu_bar_interactive, renku_popup_menu_items,
-    renku_vertical_scrollbar,
+    DialogAction, DialogSpec, HaikuTheme, IconCache, MenuBarState, MenuItem, ScrollBarState,
+    flush_evicted_kit_images, menu_dropdown_width, renku_dialog_modal_animated,
+    renku_menu_bar_backdrop, renku_menu_bar_height, renku_menu_bar_interactive,
+    renku_popup_menu_items, renku_vertical_scrollbar,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -113,14 +117,22 @@ struct DropPalette {
     toolbar_bg: u32,
     card_bg: u32,
     surface: u32,
+    seg_track: u32,
+    seg_active: u32,
+    btn_bg: u32,
     input_bg: u32,
     border: u32,
+    hairline: u32,
+    status_bg: u32,
+    status_hi: u32,
     text: u32,
     muted: u32,
     accent: u32,
     accent_soft: u32,
+    accent_ring: u32,
     ok: u32,
     ok_soft: u32,
+    ok_ring: u32,
     warn: u32,
     warn_soft: u32,
     danger: u32,
@@ -185,6 +197,7 @@ pub struct DropView {
     peers_scroll: ScrollBarState,
     history_scroll: ScrollBarState,
     active_drag: Option<(DragTarget, f32)>,
+    icon_cache: IconCache,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -377,6 +390,7 @@ impl DropView {
             peers_scroll: ScrollBarState::new(),
             history_scroll: ScrollBarState::new(),
             active_drag: None,
+            icon_cache: IconCache::new(),
             shutdown,
         }
     }
@@ -388,44 +402,98 @@ impl DropView {
     fn colors(&self) -> DropPalette {
         if self.theme.is_dark() {
             DropPalette {
-                bg: 0x181B20,
-                pane_bg: 0x1E2229,
-                toolbar_bg: 0x22262E,
-                card_bg: 0x252A33,
-                surface: 0x2C323D,
+                bg: 0x171A1F,
+                pane_bg: 0x1C1F26,
+                toolbar_bg: 0x21252D,
+                card_bg: 0x252A34,
+                surface: 0x2C323E,
+                seg_track: 0x181B22,
+                seg_active: 0x333B4A,
+                btn_bg: 0x2C323E,
                 input_bg: 0x13161B,
-                border: 0x343B47,
-                text: 0xEEF2F7,
-                muted: 0x99A3B2,
-                accent: 0x3B82F6,
-                accent_soft: 0x1C2E4A,
+                border: 0x363D4B,
+                hairline: 0x2F3542,
+                status_bg: 0x1E222A,
+                status_hi: 0x2D333E,
+                text: 0xF0F3F8,
+                muted: 0x9BA5B5,
+                accent: 0x388BFF,
+                accent_soft: 0x1B2F4D,
+                accent_ring: 0x2A5594,
                 ok: 0x34C77B,
-                ok_soft: 0x183828,
+                ok_soft: 0x173626,
+                ok_ring: 0x256945,
                 warn: 0xE89B35,
-                warn_soft: 0x3B2B14,
-                danger: 0xE0525E,
-                danger_soft: 0x3B1E23,
+                warn_soft: 0x3A2B14,
+                danger: 0xE25461,
+                danger_soft: 0x3B1D23,
             }
         } else {
             DropPalette {
-                bg: 0xF5F7FA,
-                pane_bg: 0xFFFFFF,
-                toolbar_bg: 0xF1F3F7,
+                bg: 0xF3F5F8,
+                pane_bg: 0xF7F8FA,
+                toolbar_bg: 0xFAFAFB,
                 card_bg: 0xFFFFFF,
-                surface: 0xEAEEF5,
+                surface: 0xECEEF2,
+                seg_track: 0xECEEF2,
+                seg_active: 0xFFFFFF,
+                btn_bg: 0xFFFFFF,
                 input_bg: 0xFFFFFF,
-                border: 0xD8DEE8,
-                text: 0x1B1F24,
-                muted: 0x5B6472,
-                accent: 0x2563EB,
-                accent_soft: 0xE5EEFF,
-                ok: 0x1D8F52,
-                ok_soft: 0xE2F6EB,
-                warn: 0xC67610,
+                border: 0xD4D9E2,
+                hairline: 0xE6E9EF,
+                status_bg: 0xEAECEF,
+                status_hi: 0xFFFFFF,
+                text: 0x16191E,
+                muted: 0x5E6775,
+                accent: 0x1B75F0,
+                accent_soft: 0xE8F2FE,
+                accent_ring: 0xB8D6FC,
+                ok: 0x198750,
+                ok_soft: 0xE3F6EC,
+                ok_ring: 0xA8E0C2,
+                warn: 0xC4740E,
                 warn_soft: 0xFEF1DD,
-                danger: 0xC93644,
+                danger: 0xCC3342,
                 danger_soft: 0xFCE8EA,
             }
+        }
+    }
+
+    fn card_shadow(&self) -> Vec<BoxShadow> {
+        if self.theme.is_dark() {
+            vec![
+                BoxShadow {
+                    color: rgba(0x0000004D).into(),
+                    offset: point(px(0.0), px(3.0)),
+                    blur_radius: px(10.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x0000002B).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(2.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: rgba(0x10182814).into(),
+                    offset: point(px(0.0), px(3.0)),
+                    blur_radius: px(10.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x1018280A).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(2.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
         }
     }
 
@@ -1373,6 +1441,11 @@ impl DropView {
 
 impl Render for DropView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        flush_evicted_kit_images(window, cx);
+        for evicted in self.icon_cache.take_evicted() {
+            let _ = window.drop_image(evicted);
+        }
+
         if !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle, cx);
         }
@@ -1384,13 +1457,13 @@ impl Render for DropView {
         let vp_h = f32::from(vp.height).max(460.0);
 
         let menu_bar_h = renku_menu_bar_height(&self.theme);
-        let top_bar_h = (46.0 * s).round();
+        let top_bar_h = (50.0 * s).round();
         let progress_h = if self.active_progress.is_some() {
             (46.0 * s).round()
         } else {
             0.0
         };
-        let status_bar_h = (26.0 * s).round();
+        let status_bar_h = (28.0 * s).round();
         let body_h = (vp_h - menu_bar_h - top_bar_h - progress_h - status_bar_h).max(200.0);
 
         let menu_spec = build_drop_menus(
@@ -1510,23 +1583,29 @@ impl DropView {
         bar_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let ctrl_h = (30.0 * s).round();
-        let (mode_fg, mode_bg) = match self.settings.receive_mode {
-            ReceiveMode::AskFirst => (pal.accent, pal.accent_soft),
-            ReceiveMode::QuickSave => (pal.ok, pal.ok_soft),
-            ReceiveMode::Off => (pal.muted, pal.surface),
+        let ctrl_h = (32.0 * s).round();
+        let pill_h = (30.0 * s).round();
+        let (mode_fg, mode_bg, mode_border, dot_halo) = match self.settings.receive_mode {
+            ReceiveMode::AskFirst => (pal.accent, pal.accent_soft, pal.accent_ring, pal.accent_ring),
+            ReceiveMode::QuickSave => (pal.ok, pal.ok_soft, pal.ok_ring, pal.ok_ring),
+            ReceiveMode::Off => (pal.muted, pal.surface, pal.border, pal.border),
         };
-        let mode_label = self.catalog.tr(self.settings.receive_mode.label_key()).to_string();
+        let mode_label = self
+            .catalog
+            .tr(self.settings.receive_mode.label_key())
+            .to_string();
         let hist_label = if self.history.is_empty() {
             self.catalog.tr("History").to_string()
         } else {
             format!("{} ({})", self.catalog.tr("History"), self.history.len())
         };
+        let div_1_visible = self.tab != DropTab::Send && self.tab != DropTab::Receive;
+        let div_2_visible = self.tab != DropTab::Receive && self.tab != DropTab::History;
 
         div()
             .w_full()
             .h(px(bar_h))
-            .px(px((14.0 * s).round()))
+            .px(px((16.0 * s).round()))
             .bg(rgb(pal.toolbar_bg))
             .border_b_1()
             .border_color(rgb(pal.border))
@@ -1538,14 +1617,29 @@ impl DropView {
                 div()
                     .h(px(ctrl_h))
                     .p(px((2.0 * s).round()))
-                    .rounded(px((7.0 * s).round()))
-                    .bg(rgb(pal.surface))
+                    .rounded(px((8.0 * s).round()))
+                    .bg(rgb(pal.seg_track))
                     .border_1()
-                    .border_color(rgb(pal.border))
+                    .border_color(rgb(pal.hairline))
                     .flex()
                     .items_center()
                     .gap(px((2.0 * s).round()))
-                    .child(self.tab_segment("tab-send", self.catalog.tr("Send"), DropTab::Send, pal, s, cx))
+                    .child(self.tab_segment(
+                        "tab-send",
+                        self.catalog.tr("Send"),
+                        DropTab::Send,
+                        pal,
+                        s,
+                        cx,
+                    ))
+                    .when(div_1_visible, |d| {
+                        d.child(
+                            div()
+                                .w(px(1.0))
+                                .h(px((14.0 * s).round()))
+                                .bg(rgb(pal.border)),
+                        )
+                    })
                     .child(self.tab_segment(
                         "tab-receive",
                         self.catalog.tr("Receive"),
@@ -1554,7 +1648,22 @@ impl DropView {
                         s,
                         cx,
                     ))
-                    .child(self.tab_segment("tab-history", &hist_label, DropTab::History, pal, s, cx)),
+                    .when(div_2_visible, |d| {
+                        d.child(
+                            div()
+                                .w(px(1.0))
+                                .h(px((14.0 * s).round()))
+                                .bg(rgb(pal.border)),
+                        )
+                    })
+                    .child(self.tab_segment(
+                        "tab-history",
+                        &hist_label,
+                        DropTab::History,
+                        pal,
+                        s,
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -1564,30 +1673,41 @@ impl DropView {
                     .child(
                         div()
                             .id("pill-receive-mode")
-                            .h(px(ctrl_h))
-                            .px(px((10.0 * s).round()))
-                            .rounded(px((6.0 * s).round()))
+                            .h(px(pill_h))
+                            .px(px((11.0 * s).round()))
+                            .rounded(px((8.0 * s).round()))
                             .border_1()
-                            .border_color(rgb(mode_fg))
+                            .border_color(rgb(mode_border))
                             .text_color(rgb(mode_fg))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px((6.0 * s).round()))
+                            .gap(px((7.0 * s).round()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_transient_state();
-                                this.settings.receive_mode = this.settings.receive_mode.next_cycle();
+                                this.settings.receive_mode =
+                                    this.settings.receive_mode.next_cycle();
                                 this.persist_settings();
                                 cx.notify();
                             }))
                             .child(
                                 div()
-                                    .w(px((7.0 * s).round()))
-                                    .h(px((7.0 * s).round()))
+                                    .w(px((12.0 * s).round()))
+                                    .h(px((12.0 * s).round()))
                                     .rounded_full()
-                                    .bg(rgb(mode_fg)),
+                                    .bg(rgb(dot_halo))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(px((6.0 * s).round()))
+                                            .h(px((6.0 * s).round()))
+                                            .rounded_full()
+                                            .bg(rgb(mode_fg)),
+                                    ),
                             )
                             .child(mode_label)
                             .animated("drop-mode-pill", Motion::snappy())
@@ -1596,15 +1716,17 @@ impl DropView {
                     .child(
                         div()
                             .id("pill-device-name")
-                            .h(px(ctrl_h))
-                            .px(px((10.0 * s).round()))
-                            .rounded(px((6.0 * s).round()))
-                            .bg(rgb(pal.surface))
+                            .h(px(pill_h))
+                            .px(px((11.0 * s).round()))
+                            .rounded(px((8.0 * s).round()))
+                            .bg(rgb(pal.btn_bg))
                             .border_1()
                             .border_color(rgb(pal.border))
+                            .shadow_xs()
                             .text_color(rgb(pal.text))
                             .text_xs()
                             .cursor_pointer()
+                            .hover(|h| h.bg(rgb(pal.surface)))
                             .flex()
                             .items_center()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1630,11 +1752,17 @@ impl DropView {
         div()
             .id(id)
             .h_full()
-            .px(px((12.0 * s).round()))
-            .rounded(px((5.0 * s).round()))
-            .bg(rgb(if active { pal.pane_bg } else { pal.surface }))
+            .px(px((13.0 * s).round()))
+            .rounded(px((6.0 * s).round()))
+            .bg(rgb(if active { pal.seg_active } else { pal.seg_track }))
+            .when(active, |d| {
+                d.border_1()
+                    .border_color(rgb(pal.hairline))
+                    .shadow_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |d| d.hover(|h| h.text_color(rgb(pal.text))))
             .text_color(rgb(if active { pal.text } else { pal.muted }))
-            .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
             .text_xs()
             .cursor_pointer()
             .flex()
@@ -1663,75 +1791,89 @@ impl DropView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let left_w = (vp_w * 0.46).round().clamp((280.0 * s).round(), (460.0 * s).round());
-        let pad = (14.0 * s).round();
-        let gap = (8.0 * s).round();
-        let hdr_h = (20.0 * s).round();
-        let action_row_h = (30.0 * s).round();
-        let snippet_section_h = (164.0 * s).round();
-        let queue_list_h = (height - pad * 2.0 - hdr_h - action_row_h - snippet_section_h - gap * 3.0).max(90.0);
+        let is_dark = self.theme.is_dark();
+        let card_shadow = self.card_shadow();
+        let left_w = (vp_w * 0.44)
+            .round()
+            .clamp((300.0 * s).round(), (460.0 * s).round());
+        let pad = (16.0 * s).round();
+        let gap = (10.0 * s).round();
+        let hdr_h = (32.0 * s).round();
+        let action_row_h = (34.0 * s).round();
+        let snippet_section_h = (138.0 * s).round();
+        let queue_list_h =
+            (height - pad * 2.0 - hdr_h - action_row_h - snippet_section_h - gap * 3.0).max(96.0);
 
-        // --- Left Column: Files Queue ---
-        let row_h = (42.0 * s).round();
-        let visible_q = ((queue_list_h / (row_h + 4.0)).floor() as usize).max(1);
+        // --- Left Column: Grouped Apple-Inset File Queue with Native HVIF Icons ---
+        let row_h = (54.0 * s).round();
+        let visible_q = ((queue_list_h / row_h).floor() as usize).max(1);
         self.queue_scroll.update_bounds(self.queue.len(), visible_q);
         let q_start = self.queue_scroll.offset;
         let q_end = (q_start + visible_q + 1).min(self.queue.len());
+        let file_icon_px = (28.0 * s).round().clamp(24.0, 48.0) as u32;
+        let file_icon_disp = (28.0 * s).round();
 
-        let mut q_els: Vec<gpui::AnyElement> = Vec::new();
-        if self.queue.is_empty() {
-            q_els.push(
-                div()
-                    .w_full()
-                    .p(px((14.0 * s).round()))
-                    .rounded(px((8.0 * s).round()))
-                    .bg(rgb(pal.bg))
-                    .border_1()
-                    .border_color(rgb(pal.border))
-                    .flex()
-                    .flex_col()
-                    .gap(px((4.0 * s).round()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(pal.text))
-                            .child(self.catalog.tr("No files queued yet").to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.muted))
-                            .child(
-                                self.catalog
-                                    .tr("Add files or a folder, or type a text snippet below.")
-                                    .to_string(),
-                            ),
-                    )
-                    .into_any_element(),
-            );
+        let queue_content: gpui::AnyElement = if self.queue.is_empty() {
+            div()
+                .w_full()
+                .p(px((16.0 * s).round()))
+                .rounded(px((10.0 * s).round()))
+                .bg(rgb(pal.card_bg))
+                .border_1()
+                .border_color(rgb(pal.border))
+                .flex()
+                .flex_col()
+                .gap(px((5.0 * s).round()))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal.text))
+                        .child(self.catalog.tr("No files queued yet").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(pal.muted))
+                        .child(
+                            self.catalog
+                                .tr("Add files or a folder, or type a text snippet below.")
+                                .to_string(),
+                        ),
+                )
+                .into_any_element()
         } else {
+            let mut q_rows: Vec<gpui::AnyElement> = Vec::with_capacity(q_end - q_start);
             for (rel, item) in self.queue[q_start..q_end].iter().enumerate() {
                 let idx = q_start + rel;
                 let item_id = item.id.clone();
                 let item_id_rm = item.id.clone();
-                let name = truncate_ellipsis(&item.display_name, 34);
+                let name = truncate_ellipsis(&item.display_name, 30);
                 let sz = format_bytes(item.size);
-                q_els.push(
+                let file_icon = self
+                    .icon_cache
+                    .get_or_load(&item.path, file_icon_px)
+                    .unwrap_or_else(|| {
+                        fallback_file_icon_image(
+                            FallbackFileIconKind::from_mime(&item.mime_type),
+                            file_icon_px,
+                            is_dark,
+                        )
+                    });
+
+                q_rows.push(
                     div()
                         .id(SharedString::from(format!("q-item-{idx}")))
                         .w_full()
                         .h(px(row_h))
                         .flex_shrink_0()
-                        .px(px((10.0 * s).round()))
-                        .rounded(px((6.0 * s).round()))
-                        .bg(rgb(pal.bg))
-                        .border_1()
-                        .border_color(rgb(pal.border))
+                        .px(px((12.0 * s).round()))
+                        .when(rel > 0, |d| d.border_t_1().border_color(rgb(pal.hairline)))
+                        .hover(|h| h.bg(rgb(pal.pane_bg)))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px((8.0 * s).round()))
+                        .gap(px((10.0 * s).round()))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1745,15 +1887,22 @@ impl DropView {
                             }),
                         )
                         .child(
+                            img(file_icon)
+                                .w(px(file_icon_disp))
+                                .h(px(file_icon_disp))
+                                .flex_shrink_0(),
+                        )
+                        .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
+                                .gap(px((2.0 * s).round()))
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px((13.0 * s).round()))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(pal.text))
                                         .overflow_hidden()
@@ -1770,12 +1919,15 @@ impl DropView {
                         .child(
                             div()
                                 .id(SharedString::from(format!("q-rm-{idx}")))
-                                .px(px((6.0 * s).round()))
-                                .py(px((2.0 * s).round()))
-                                .rounded(px((4.0 * s).round()))
-                                .bg(rgb(pal.surface))
-                                .text_xs()
+                                .w(px((24.0 * s).round()))
+                                .h(px((24.0 * s).round()))
+                                .rounded(px((6.0 * s).round()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
                                 .text_color(rgb(pal.muted))
+                                .hover(|h| h.bg(rgb(pal.surface)).text_color(rgb(pal.text)))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.queue.retain(|q| q.id != item_id_rm);
@@ -1786,33 +1938,64 @@ impl DropView {
                         .into_any_element(),
                 );
             }
-        }
-        let q_scrollbar = (self.queue_scroll.total_items > self.queue_scroll.visible_items).then(|| {
-            self.build_pane_scrollbar(DragTarget::Queue, &self.queue_scroll, queue_list_h, cx)
-        });
+            div()
+                .w_full()
+                .rounded(px((10.0 * s).round()))
+                .bg(rgb(pal.card_bg))
+                .border_1()
+                .border_color(rgb(pal.border))
+                .shadow_xs()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .children(q_rows)
+                .into_any_element()
+        };
+        let q_scrollbar = (self.queue_scroll.total_items > self.queue_scroll.visible_items).then(
+            || self.build_pane_scrollbar(DragTarget::Queue, &self.queue_scroll, queue_list_h, cx),
+        );
 
-        // --- Left Column Bottom: Zero-Reflow GPUI Text Snippet Composer ---
+        // --- Left Column Bottom: Zero-Reflow GPUI Text Snippet Composer with Apple Focus Ring ---
         let snippet_hdr_h = (20.0 * s).round();
         let snippet_gap = (6.0 * s).round();
-        let snippet_box_y =
-            body_y + pad + hdr_h + gap + action_row_h + gap + queue_list_h + gap + snippet_hdr_h + snippet_gap;
-        let snippet_box_h = (snippet_section_h - snippet_hdr_h - snippet_gap).max(80.0);
+        let snippet_ring_pad = 3.0_f32;
+        let snippet_box_y = body_y
+            + pad
+            + hdr_h
+            + gap
+            + action_row_h
+            + gap
+            + queue_list_h
+            + gap
+            + snippet_hdr_h
+            + snippet_gap;
+        let snippet_box_h = (snippet_section_h - snippet_hdr_h - snippet_gap).max(78.0);
         let snippet_el = self.render_snippet_editor(
             pal,
             s,
-            pad,
-            snippet_box_y,
-            left_w - pad * 2.0,
-            snippet_box_h,
+            pad + snippet_ring_pad,
+            snippet_box_y + snippet_ring_pad,
+            left_w - pad * 2.0 - snippet_ring_pad * 2.0,
+            (snippet_box_h - snippet_ring_pad * 2.0).max(68.0),
             window,
             cx,
         );
+        let snippet_ring_wrap = div()
+            .w_full()
+            .h(px(snippet_box_h))
+            .p(px(snippet_ring_pad))
+            .rounded(px((11.0 * s).round()))
+            .when(self.snippet_focused, |d| d.bg(rgb(pal.accent_ring)))
+            .child(snippet_el);
 
-        // --- Right Column: Nearby Devices ---
+        // --- Right Column: Nearby Devices + Subtle AirDrop Sonar Backdrop ---
         let peers_hdr_h = (32.0 * s).round();
-        let peers_list_h = (height - pad * 2.0 - peers_hdr_h - gap).max(120.0);
-        let peer_card_h = (70.0 * s).round();
-        let visible_peers = ((peers_list_h / (peer_card_h + 8.0)).floor() as usize).max(1);
+        let footer_h = (20.0 * s).round();
+        let peers_list_h =
+            (height - pad * 2.0 - peers_hdr_h - footer_h - gap * 2.0).max(120.0);
+        let peer_card_h = (92.0 * s).round();
+        let peer_gap = (12.0 * s).round();
+        let visible_peers = ((peers_list_h / (peer_card_h + peer_gap)).floor() as usize).max(1);
         self.peers_scroll
             .update_bounds(self.peers.len(), visible_peers);
         let p_start = self.peers_scroll.offset;
@@ -1827,16 +2010,20 @@ impl DropView {
             self.catalog.tr("Send").to_string()
         };
 
+        let dev_icon_px = (44.0 * s).round().clamp(32.0, 72.0) as u32;
+        let dev_icon_disp = (44.0 * s).round();
+
         let mut peer_els: Vec<gpui::AnyElement> = Vec::new();
         if self.peers.is_empty() {
             peer_els.push(
                 div()
                     .w_full()
-                    .p(px((20.0 * s).round()))
-                    .rounded(px((10.0 * s).round()))
+                    .p(px((22.0 * s).round()))
+                    .rounded(px((12.0 * s).round()))
                     .bg(rgb(pal.card_bg))
                     .border_1()
                     .border_color(rgb(pal.border))
+                    .shadow(card_shadow.clone())
                     .flex()
                     .flex_col()
                     .gap(px((8.0 * s).round()))
@@ -1864,15 +2051,18 @@ impl DropView {
                 let idx = p_start + rel;
                 let peer_send = peer.clone();
                 let peer_fp = peer.fingerprint.clone();
-                let type_badge = match peer.device_type.to_ascii_lowercase().as_str() {
-                    "mobile" => self.catalog.tr("Phone"),
-                    "tablet" => self.catalog.tr("Tablet"),
-                    _ => self.catalog.tr("Desktop"),
+                let dev_kind = DeviceIconKind::from_device_type(&peer.device_type);
+                let type_badge = match dev_kind {
+                    DeviceIconKind::Phone => self.catalog.tr("Phone"),
+                    DeviceIconKind::Tablet => self.catalog.tr("Tablet"),
+                    DeviceIconKind::Desktop => self.catalog.tr("Desktop"),
                 };
+                let dev_icon = device_icon_image(dev_kind, dev_icon_px, is_dark);
                 let short_fp = peer.short_fingerprint();
                 let addr_str = peer.address_display();
                 let alias_str = truncate_ellipsis(&peer.alias, 26);
                 let can_send_now = has_payload && !self.sending;
+                let is_primary_cta = can_send_now && idx == 0;
 
                 peer_els.push(
                     div()
@@ -1880,16 +2070,17 @@ impl DropView {
                         .w_full()
                         .h(px(peer_card_h))
                         .flex_shrink_0()
-                        .px(px((14.0 * s).round()))
-                        .py(px((10.0 * s).round()))
-                        .rounded(px((10.0 * s).round()))
+                        .px(px((16.0 * s).round()))
+                        .py(px((12.0 * s).round()))
+                        .rounded(px((12.0 * s).round()))
                         .bg(rgb(pal.card_bg))
                         .border_1()
                         .border_color(rgb(pal.border))
+                        .shadow(card_shadow.clone())
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px((10.0 * s).round()))
+                        .gap(px((14.0 * s).round()))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1903,41 +2094,44 @@ impl DropView {
                             }),
                         )
                         .child(
+                            img(dev_icon)
+                                .w(px(dev_icon_disp))
+                                .h(px(dev_icon_disp))
+                                .flex_shrink_0(),
+                        )
+                        .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px((4.0 * s).round()))
+                                .items_start()
+                                .gap(px((3.0 * s).round()))
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px((6.0 * s).round()))
-                                        .child(
-                                            div()
-                                                .px(px((6.0 * s).round()))
-                                                .py(px((1.0 * s).round()))
-                                                .rounded(px((4.0 * s).round()))
-                                                .bg(rgb(pal.accent_soft))
-                                                .text_color(rgb(pal.accent))
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(type_badge.to_string()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(pal.text))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .child(alias_str),
-                                        ),
+                                        .px(px((8.0 * s).round()))
+                                        .py(px((1.5 * s).round()))
+                                        .rounded_full()
+                                        .bg(rgb(pal.accent_soft))
+                                        .text_color(rgb(pal.accent))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(type_badge.to_string()),
                                 )
                                 .child(
                                     div()
+                                        .w_full()
+                                        .text_size(px((14.0 * s).round()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.text))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(alias_str),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
                                         .text_xs()
                                         .text_color(rgb(pal.muted))
                                         .overflow_hidden()
@@ -1948,22 +2142,37 @@ impl DropView {
                         .child(
                             div()
                                 .id(SharedString::from(format!("peer-send-{idx}")))
-                                .px(px((12.0 * s).round()))
-                                .py(px((6.0 * s).round()))
-                                .rounded(px((6.0 * s).round()))
-                                .bg(rgb(if can_send_now {
-                                    pal.accent
-                                } else {
-                                    pal.surface
-                                }))
-                                .text_color(rgb(if can_send_now {
-                                    0xFFFFFF
-                                } else {
-                                    pal.muted
-                                }))
+                                .flex_shrink_0()
+                                .px(px((14.0 * s).round()))
+                                .py(px((7.0 * s).round()))
+                                .rounded(px((8.0 * s).round()))
+                                .when(is_primary_cta, |d| {
+                                    d.bg(rgb(pal.accent))
+                                        .text_color(rgb(0xFFFFFF))
+                                        .shadow_xs()
+                                        .cursor_pointer()
+                                })
+                                .when(can_send_now && !is_primary_cta, |d| {
+                                    d.bg(rgb(pal.btn_bg))
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                        .text_color(rgb(pal.text))
+                                        .shadow_xs()
+                                        .hover(|h| {
+                                            h.bg(rgb(pal.accent))
+                                                .border_color(rgb(pal.accent))
+                                                .text_color(rgb(0xFFFFFF))
+                                        })
+                                        .cursor_pointer()
+                                })
+                                .when(!can_send_now, |d| {
+                                    d.bg(rgb(pal.surface))
+                                        .border_1()
+                                        .border_color(rgb(pal.hairline))
+                                        .text_color(rgb(pal.muted))
+                                })
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .when(can_send_now, |d| d.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.sending {
                                         this.start_send_to_peer(peer_send.clone(), None, cx);
@@ -1975,9 +2184,16 @@ impl DropView {
                 );
             }
         }
-        let peers_scrollbar = (self.peers_scroll.total_items > self.peers_scroll.visible_items).then(|| {
-            self.build_pane_scrollbar(DragTarget::Peers, &self.peers_scroll, peers_list_h, cx)
-        });
+        let peers_scrollbar = (self.peers_scroll.total_items > self.peers_scroll.visible_items)
+            .then(|| {
+                self.build_pane_scrollbar(DragTarget::Peers, &self.peers_scroll, peers_list_h, cx)
+            });
+
+        let right_w = (vp_w - left_w).max(320.0);
+        let sonar_disp = right_w.min(height).clamp(260.0, 440.0).round();
+        // Quantize backing bitmap size to 64px buckets to avoid cache churn while resizing.
+        let sonar_px = (((sonar_disp / 64.0).round() as u32) * 64).clamp(256, 448);
+        let sonar_img = sonar_rings_image(sonar_px, is_dark);
 
         div()
             .w_full()
@@ -2016,6 +2232,7 @@ impl DropView {
                                         .id("btn-clear-queue")
                                         .text_xs()
                                         .text_color(rgb(pal.muted))
+                                        .hover(|h| h.text_color(rgb(pal.accent)))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.queue.clear();
@@ -2032,14 +2249,15 @@ impl DropView {
                             .h(px(action_row_h))
                             .flex()
                             .items_center()
-                            .gap(px((6.0 * s).round()))
+                            .gap(px((8.0 * s).round()))
                             .child(
                                 div()
                                     .id("btn-add-files")
-                                    .px(px((10.0 * s).round()))
-                                    .py(px((5.0 * s).round()))
-                                    .rounded(px((6.0 * s).round()))
+                                    .px(px((12.0 * s).round()))
+                                    .py(px((6.0 * s).round()))
+                                    .rounded(px((8.0 * s).round()))
                                     .bg(rgb(pal.accent))
+                                    .shadow_xs()
                                     .text_color(rgb(0xFFFFFF))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -2052,14 +2270,17 @@ impl DropView {
                             .child(
                                 div()
                                     .id("btn-add-folder")
-                                    .px(px((10.0 * s).round()))
-                                    .py(px((5.0 * s).round()))
-                                    .rounded(px((6.0 * s).round()))
-                                    .bg(rgb(pal.surface))
+                                    .px(px((12.0 * s).round()))
+                                    .py(px((6.0 * s).round()))
+                                    .rounded(px((8.0 * s).round()))
+                                    .bg(rgb(pal.btn_bg))
                                     .border_1()
                                     .border_color(rgb(pal.border))
+                                    .shadow_xs()
                                     .text_color(rgb(pal.text))
                                     .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .hover(|h| h.bg(rgb(pal.surface)))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_filepanel_add(true, cx);
@@ -2088,9 +2309,8 @@ impl DropView {
                                     .h_full()
                                     .flex()
                                     .flex_col()
-                                    .gap(px((4.0 * s).round()))
                                     .overflow_hidden()
-                                    .children(q_els),
+                                    .child(queue_content),
                             )
                             .children(q_scrollbar),
                     )
@@ -2121,6 +2341,7 @@ impl DropView {
                                                 .id("btn-clear-snippet")
                                                 .text_xs()
                                                 .text_color(rgb(pal.muted))
+                                                .hover(|h| h.text_color(rgb(pal.accent)))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.snippet.clear();
@@ -2130,100 +2351,146 @@ impl DropView {
                                         )
                                     }),
                             )
-                            .child(snippet_el),
+                            .child(snippet_ring_wrap),
                     ),
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
-                    .p(px(pad))
                     .bg(rgb(pal.bg))
-                    .flex()
-                    .flex_col()
-                    .gap(px((8.0 * s).round()))
+                    .overflow_hidden()
                     .child(
                         div()
-                            .w_full()
-                            .h(px(peers_hdr_h))
+                            .absolute()
+                            .inset_0()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal.muted))
-                                    .child(self.catalog.tr("NEARBY DEVICES").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px((6.0 * s).round()))
-                                    .child(
-                                        div()
-                                            .id("btn-rescan")
-                                            .px(px((9.0 * s).round()))
-                                            .py(px((4.0 * s).round()))
-                                            .rounded(px((5.0 * s).round()))
-                                            .bg(rgb(pal.surface))
-                                            .border_1()
-                                            .border_color(rgb(pal.border))
-                                            .text_color(rgb(pal.text))
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, win, cx| {
-                                                this.dispatch_cmd(DropCmd::RescanDevices, win, cx);
-                                            }))
-                                            .child(self.catalog.tr("Rescan").to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-enter-ip")
-                                            .px(px((9.0 * s).round()))
-                                            .py(px((4.0 * s).round()))
-                                            .rounded(px((5.0 * s).round()))
-                                            .bg(rgb(pal.surface))
-                                            .border_1()
-                                            .border_color(rgb(pal.border))
-                                            .text_color(rgb(pal.text))
-                                            .text_xs()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, win, cx| {
-                                                this.dispatch_cmd(DropCmd::ConnectByIp, win, cx);
-                                            }))
-                                            .child(self.catalog.tr("Enter IP…").to_string()),
-                                    ),
-                            ),
+                            .justify_center()
+                            .child(img(sonar_img).w(px(sonar_disp)).h(px(sonar_disp))),
                     )
                     .child(
                         div()
-                            .id("peers-scroll-area")
-                            .w_full()
-                            .h(px(peers_list_h))
+                            .relative()
+                            .size_full()
+                            .p(px(pad))
                             .flex()
-                            .overflow_hidden()
-                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                let d = scroll_delta_lines(&ev.delta);
-                                if d != 0 {
-                                    this.peers_scroll.scroll_by(d);
-                                    cx.notify();
-                                }
-                            }))
+                            .flex_col()
+                            .gap(px(gap))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .h_full()
+                                    .w_full()
+                                    .h(px(peers_hdr_h))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px((8.0 * s).round()))
-                                    .overflow_hidden()
-                                    .children(peer_els),
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.muted))
+                                            .child(self.catalog.tr("NEARBY DEVICES").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px((6.0 * s).round()))
+                                            .child(
+                                                div()
+                                                    .id("btn-rescan")
+                                                    .px(px((10.0 * s).round()))
+                                                    .py(px((5.0 * s).round()))
+                                                    .rounded(px((7.0 * s).round()))
+                                                    .bg(rgb(pal.btn_bg))
+                                                    .border_1()
+                                                    .border_color(rgb(pal.border))
+                                                    .shadow_xs()
+                                                    .text_color(rgb(pal.text))
+                                                    .text_xs()
+                                                    .hover(|h| h.bg(rgb(pal.surface)))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                        this.dispatch_cmd(
+                                                            DropCmd::RescanDevices,
+                                                            win,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(self.catalog.tr("Rescan").to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-enter-ip")
+                                                    .px(px((10.0 * s).round()))
+                                                    .py(px((5.0 * s).round()))
+                                                    .rounded(px((7.0 * s).round()))
+                                                    .bg(rgb(pal.btn_bg))
+                                                    .border_1()
+                                                    .border_color(rgb(pal.border))
+                                                    .shadow_xs()
+                                                    .text_color(rgb(pal.text))
+                                                    .text_xs()
+                                                    .hover(|h| h.bg(rgb(pal.surface)))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                        this.dispatch_cmd(
+                                                            DropCmd::ConnectByIp,
+                                                            win,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        self.catalog.tr("Enter IP…").to_string(),
+                                                    ),
+                                            ),
+                                    ),
                             )
-                            .children(peers_scrollbar),
+                            .child(
+                                div()
+                                    .id("peers-scroll-area")
+                                    .w_full()
+                                    .h(px(peers_list_h))
+                                    .flex()
+                                    .overflow_hidden()
+                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                        let d = scroll_delta_lines(&ev.delta);
+                                        if d != 0 {
+                                            this.peers_scroll.scroll_by(d);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .h_full()
+                                            .pb(px((6.0 * s).round()))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(peer_gap))
+                                            .overflow_hidden()
+                                            .children(peer_els),
+                                    )
+                                    .children(peers_scrollbar),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(footer_h))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child(
+                                        self.catalog
+                                            .tr("Encrypted local sharing · Works with LocalSend")
+                                            .to_string(),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -2508,6 +2775,7 @@ impl DropView {
                     .bg(rgb(pal.card_bg))
                     .border_1()
                     .border_color(rgb(pal.border))
+                    .shadow(self.card_shadow())
                     .flex()
                     .flex_col()
                     .gap(px((12.0 * s).round()))
@@ -2663,9 +2931,9 @@ impl DropView {
                                 div()
                                     .p(px((2.0 * s).round()))
                                     .rounded(px((7.0 * s).round()))
-                                    .bg(rgb(pal.surface))
+                                    .bg(rgb(pal.seg_track))
                                     .border_1()
-                                    .border_color(rgb(pal.border))
+                                    .border_color(rgb(pal.hairline))
                                     .flex()
                                     .items_center()
                                     .gap(px((2.0 * s).round()))
@@ -2713,7 +2981,7 @@ impl DropView {
         div()
             .w_full()
             .py(px((6.0 * s).round()))
-            .when(bottom_border, |d| d.border_b_1().border_color(rgb(pal.border)))
+            .when(bottom_border, |d| d.border_b_1().border_color(rgb(pal.hairline)))
             .flex()
             .items_center()
             .justify_between()
@@ -2736,12 +3004,14 @@ impl DropView {
                             .id(id)
                             .px(px((8.0 * s).round()))
                             .py(px((4.0 * s).round()))
-                            .rounded(px((5.0 * s).round()))
-                            .bg(rgb(pal.surface))
+                            .rounded(px((7.0 * s).round()))
+                            .bg(rgb(pal.btn_bg))
                             .border_1()
                             .border_color(rgb(pal.border))
+                            .shadow_xs()
                             .text_color(rgb(pal.text))
                             .text_xs()
+                            .hover(|h| h.bg(rgb(pal.surface)))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, win, cx| {
                                 this.dispatch_cmd(cmd.clone(), win, cx);
@@ -2767,12 +3037,17 @@ impl DropView {
         };
         div()
             .id(id)
-            .px(px((10.0 * s).round()))
+            .px(px((11.0 * s).round()))
             .py(px((4.0 * s).round()))
-            .rounded(px((5.0 * s).round()))
-            .bg(rgb(if active { pal.pane_bg } else { pal.surface }))
+            .rounded(px((6.0 * s).round()))
+            .bg(rgb(if active { pal.seg_active } else { pal.seg_track }))
+            .when(active, |d| {
+                d.border_1()
+                    .border_color(rgb(pal.hairline))
+                    .shadow_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
             .text_color(rgb(if active { active_fg } else { pal.muted }))
-            .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
             .text_xs()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2859,12 +3134,13 @@ impl DropView {
                         .w_full()
                         .h(px(row_h))
                         .flex_shrink_0()
-                        .px(px((14.0 * s).round()))
+                        .px(px((16.0 * s).round()))
                         .py(px((10.0 * s).round()))
-                        .rounded(px((8.0 * s).round()))
+                        .rounded(px((11.0 * s).round()))
                         .bg(rgb(pal.card_bg))
                         .border_1()
                         .border_color(rgb(pal.border))
+                        .shadow(self.card_shadow())
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3142,25 +3418,33 @@ impl DropView {
         div()
             .w_full()
             .h(px(bar_h))
-            .px(px((12.0 * s).round()))
-            .bg(rgb(pal.toolbar_bg))
+            .bg(rgb(pal.status_bg))
             .border_t_1()
             .border_color(rgb(pal.border))
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px((12.0 * s).round()))
-            .text_xs()
-            .text_color(rgb(pal.muted))
+            .flex_col()
+            .child(div().w_full().h(px(1.0)).bg(rgb(pal.status_hi)))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(left_text),
+                    .w_full()
+                    .px(px((14.0 * s).round()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px((12.0 * s).round()))
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(left_text),
+                    )
+                    .child(div().flex_shrink_0().child(right_text)),
             )
-            .child(div().flex_shrink_0().child(right_text))
     }
 
     fn render_context_menu(

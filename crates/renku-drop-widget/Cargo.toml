@@ -1,6 +1,6 @@
 [package]
 name = "renku-drop-widget"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "MIT"
 description = "RenkuShell Control Center widget plugin for RenkuOS Drop"
