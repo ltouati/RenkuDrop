@@ -145,6 +145,7 @@ pub struct DropLaunchConfig {
     pub port_override: Option<u16>,
     pub use_https: bool,
     pub allow_bg_handoff: bool,
+    pub initial_tab: DropTab,
     pub initial_files: Vec<PathBuf>,
 }
 
@@ -361,7 +362,7 @@ impl DropView {
             peer_rx,
             send_progress_rx,
             send_progress_tx,
-            tab: DropTab::Send,
+            tab: cfg.initial_tab,
             menu_bar: MenuBarState::new(Vec::new()),
             context_menu: None,
             dialog: None,

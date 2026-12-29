@@ -10,10 +10,43 @@ use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, Windo
 use gpui_renku::RenkuPlatform;
 use renku_drop::background::{BackgroundConfig, run_background_receiver};
 use renku_drop::i18n::{APP_SIGNATURE, Catalog};
-use renku_drop_core::model::{default_settings_dir, safe_ui_scale};
+use renku_drop::menus::DropTab;
+use renku_drop_core::model::{
+    LOCALSEND_DEFAULT_PORT, LOCALSEND_PROTOCOL_VERSION, LocalSendInfoDto, collect_files_from_path,
+    default_settings_dir, safe_ui_scale,
+};
+use renku_drop_core::protocol::{
+    SendError, probe_peer_info, send_files_to_peer, send_text_to_peer,
+};
+use renku_drop_core::tls::TlsIdentity;
 use renku_kit::HaikuTheme;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+
+fn parse_host_port(spec: &str, default_port: u16) -> Result<(String, u16), String> {
+    if let Some((host, port_s)) = spec.rsplit_once(':') {
+        let port = port_s
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port in '{spec}'"))?;
+        Ok((host.to_string(), port))
+    } else {
+        Ok((spec.to_string(), default_port))
+    }
+}
+
+fn sender_info_for_cli(ident: &TlsIdentity, use_https: bool) -> LocalSendInfoDto {
+    LocalSendInfoDto {
+        alias: "RenkuOS".into(),
+        version: LOCALSEND_PROTOCOL_VERSION.into(),
+        device_model: Some("RenkuOS".into()),
+        device_type: Some("desktop".into()),
+        fingerprint: ident.fingerprint.clone(),
+        port: Some(LOCALSEND_DEFAULT_PORT),
+        protocol: Some(if use_https { "https" } else { "http" }.into()),
+        download: false,
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,6 +57,11 @@ fn main() -> ExitCode {
     let mut download_dir_override: Option<PathBuf> = None;
     let mut port_override: Option<u16> = None;
     let mut use_https = true;
+    let mut initial_tab = DropTab::Send;
+    let mut probe_target: Option<String> = None;
+    let mut send_file_target: Option<String> = None;
+    let mut send_text_target: Option<(String, String)> = None;
+    let mut pin_arg: Option<String> = None;
     let mut initial_files: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
@@ -33,6 +71,53 @@ fn main() -> ExitCode {
             "--light" => force_dark = Some(false),
             "--background" => background_mode = true,
             "--plain-http" => use_https = false,
+            "--tab" => {
+                if let Some(v) = args.get(i + 1) {
+                    initial_tab = match v.as_str() {
+                        "send" => DropTab::Send,
+                        "receive" => DropTab::Receive,
+                        "history" => DropTab::History,
+                        other => {
+                            eprintln!("Unknown --tab value '{other}' (send|receive|history)");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    i += 1;
+                }
+            }
+            "--probe" => {
+                if let Some(v) = args.get(i + 1) {
+                    probe_target = Some(v.clone());
+                    i += 1;
+                } else {
+                    eprintln!("--probe requires <ip[:port]>");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--send-file" => {
+                if let Some(v) = args.get(i + 1) {
+                    send_file_target = Some(v.clone());
+                    i += 1;
+                } else {
+                    eprintln!("--send-file requires <ip[:port]>");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--send-text" => {
+                if let (Some(target), Some(text)) = (args.get(i + 1), args.get(i + 2)) {
+                    send_text_target = Some((target.clone(), text.clone()));
+                    i += 2;
+                } else {
+                    eprintln!("--send-text requires <ip[:port]> <text>");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--pin" => {
+                if let Some(v) = args.get(i + 1) {
+                    pin_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
             "--locale" => {
                 if let Some(v) = args.get(i + 1) {
                     locale_override = Some(v.clone());
@@ -61,7 +146,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: renku-drop [--background] [--dark|--light] [--locale CODE] [--port PORT] [FILES...]"
+                    "Usage: renku-drop [--background] [--dark|--light] [--tab send|receive|history] [--locale CODE] [--port PORT] [--probe IP:PORT] [--send-file IP:PORT [--pin PIN] FILES...] [--send-text IP:PORT TEXT [--pin PIN]] [FILES...]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -71,6 +156,148 @@ fn main() -> ExitCode {
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(target) = probe_target {
+        let (host, port) = match parse_host_port(&target, LOCALSEND_DEFAULT_PORT) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match probe_peer_info(&host, port, use_https) {
+            Ok(peer) => {
+                println!(
+                    "[OK] alias={} ip={} port={} protocol={} fp={}",
+                    peer.alias,
+                    peer.ip,
+                    peer.port,
+                    peer.protocol,
+                    peer.fingerprint
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("[ERROR] probe failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(target) = send_file_target {
+        if initial_files.is_empty() {
+            eprintln!("[ERROR] --send-file requires at least one file or directory path");
+            return ExitCode::FAILURE;
+        }
+        let (host, port) = match parse_host_port(&target, LOCALSEND_DEFAULT_PORT) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let peer = match probe_peer_info(&host, port, use_https) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ERROR] probe failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut items = Vec::new();
+        for p in &initial_files {
+            match collect_files_from_path(p) {
+                Ok(found) => items.extend(found),
+                Err(e) => {
+                    eprintln!("[ERROR] collect {}: {e}", p.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let ident = match TlsIdentity::generate_ephemeral() {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("[ERROR] TLS identity generation failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let info = sender_info_for_cli(&ident, use_https);
+        let cancel = AtomicBool::new(false);
+        return match send_files_to_peer(
+            &peer,
+            &info,
+            Some(&ident),
+            &items,
+            pin_arg.as_deref(),
+            &cancel,
+            None,
+        ) {
+            Ok(entry) => {
+                println!(
+                    "[OK] sent {} file(s) ({} bytes) to {}",
+                    entry.file_count, entry.total_bytes, entry.peer_alias
+                );
+                ExitCode::SUCCESS
+            }
+            Err(SendError::PinRequired) => {
+                eprintln!("[ERROR] PIN required");
+                ExitCode::from(3)
+            }
+            Err(SendError::Declined) => {
+                eprintln!("[ERROR] transfer declined");
+                ExitCode::from(4)
+            }
+            Err(e) => {
+                eprintln!("[ERROR] send failed: {e:?}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some((target, text)) = send_text_target {
+        let (host, port) = match parse_host_port(&target, LOCALSEND_DEFAULT_PORT) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let peer = match probe_peer_info(&host, port, use_https) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ERROR] probe failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let ident = match TlsIdentity::generate_ephemeral() {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("[ERROR] TLS identity generation failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let info = sender_info_for_cli(&ident, use_https);
+        return match send_text_to_peer(&peer, &info, Some(&ident), &text, pin_arg.as_deref()) {
+            Ok(entry) => {
+                println!(
+                    "[OK] sent text ({} bytes) to {}",
+                    entry.total_bytes, entry.peer_alias
+                );
+                ExitCode::SUCCESS
+            }
+            Err(SendError::PinRequired) => {
+                eprintln!("[ERROR] PIN required");
+                ExitCode::from(3)
+            }
+            Err(SendError::Declined) => {
+                eprintln!("[ERROR] transfer declined");
+                ExitCode::from(4)
+            }
+            Err(e) => {
+                eprintln!("[ERROR] send text failed: {e:?}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let is_custom_env =
@@ -105,6 +332,7 @@ fn main() -> ExitCode {
         port_override,
         use_https,
         allow_bg_handoff: !is_custom_env,
+        initial_tab,
         initial_files,
     };
 
