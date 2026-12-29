@@ -1375,7 +1375,7 @@ dependencies = [
 [[package]]
 name = "gpui-renku"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-gpui?branch=main#bb23f17d322392885ffe03b061685b2422f18098"
+source = "git+https://github.com/ltouati/renku-gpui?branch=main#223bf3bb5d1b2b27d213490d23ffeb0f4dfb4f04"
 dependencies = [
  "anyhow",
  "blade-graphics",
@@ -3027,7 +3027,7 @@ dependencies = [
 [[package]]
 name = "renku-kit"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-gpui?branch=main#bb23f17d322392885ffe03b061685b2422f18098"
+source = "git+https://github.com/ltouati/renku-gpui?branch=main#223bf3bb5d1b2b27d213490d23ffeb0f4dfb4f04"
 dependencies = [
  "gpui",
  "image",
@@ -3039,7 +3039,7 @@ dependencies = [
 [[package]]
 name = "renku-window"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-gpui?branch=main#bb23f17d322392885ffe03b061685b2422f18098"
+source = "git+https://github.com/ltouati/renku-gpui?branch=main#223bf3bb5d1b2b27d213490d23ffeb0f4dfb4f04"
 dependencies = [
  "cc",
 ]
@@ -3092,7 +3092,7 @@ dependencies = [
  "getrandom 0.2.17",
  "libc",
  "untrusted",
- "windows-sys 0.52.0",
+ "windows-sys",
 ]
 
 [[package]]
@@ -4010,7 +4010,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys",
 ]
 
 [[package]]
@@ -4121,15 +4121,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
 dependencies = [
  "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.61.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
-dependencies = [
- "windows-link",
 ]
 
 [[package]]
