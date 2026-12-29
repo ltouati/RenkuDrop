@@ -8,7 +8,7 @@ mod ui;
 use crate::ui::{DropLaunchConfig, DropView};
 use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_renku::RenkuPlatform;
-use renku_drop::background::{BackgroundConfig, run_background_receiver};
+use renku_drop::background::{BackgroundConfig, run_background_receiver, signal_gui_takeover};
 use renku_drop::i18n::{APP_SIGNATURE, Catalog};
 use renku_drop::menus::DropTab;
 use renku_drop_core::model::{
@@ -392,6 +392,10 @@ fn main() -> ExitCode {
         initial_tab,
         initial_files,
     };
+
+    // Notify any headless `--background` receiver to yield port 53317 immediately
+    // before GPU/window initialization so handoff completes without racing startup.
+    signal_gui_takeover(&launch_cfg.settings_dir);
 
     let platform = match RenkuPlatform::new(APP_SIGNATURE) {
         Ok(p) => p,

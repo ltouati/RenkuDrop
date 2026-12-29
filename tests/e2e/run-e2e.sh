@@ -246,6 +246,11 @@ EOF
     sleep 0.3
   done
   echo "[drop-e2e] BG_YIELDED=$BG_YIELDED"
+  if [ "$BG_YIELDED" -ne 1 ]; then
+    ls -la "$DEFAULT_CFG" 2>&1 || true
+    ps | grep -i Drop 2>&1 || true
+    cat /tmp/drop_gui_takeover.log 2>&1 || true
+  fi
   test "$BG_YIELDED" -eq 1
   kill -0 "$GUI_PID"
   curl -kfsS --max-time 2 "https://127.0.0.1:53317/api/localsend/v2/info" | grep -q "RenkuWidgetE2E"
