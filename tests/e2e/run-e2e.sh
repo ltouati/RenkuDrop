@@ -253,7 +253,16 @@ EOF
   fi
   test "$BG_YIELDED" -eq 1
   kill -0 "$GUI_PID"
-  curl -kfsS --max-time 2 "https://127.0.0.1:53317/api/localsend/v2/info" | grep -q "RenkuWidgetE2E"
+  GUI_UP=0
+  for _ in $(seq 1 30); do
+    if curl -kfsS --max-time 2 "https://127.0.0.1:53317/api/localsend/v2/info" 2>/dev/null | grep -q "RenkuWidgetE2E"; then
+      GUI_UP=1
+      break
+    fi
+    sleep 0.5
+  done
+  echo "[drop-e2e] GUI_UP=$GUI_UP"
+  test "$GUI_UP" -eq 1
 
   # 3. Clean handback to Drop --background on graceful GUI exit
   hey "$DROP_SIG" quit >/dev/null 2>&1 || true
