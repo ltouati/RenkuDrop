@@ -216,6 +216,7 @@ EOF
 
   # 1. Real widget toggle WITHOUT RENKU_DROP_NO_LAUNCH=1 auto-spawns Drop --background
   OUT="$("$WIDGET_BIN" --action toggle)"
+  echo "[drop-e2e] widget toggle out: $OUT"
   echo "$OUT" | grep -q '"active":true'
   grep -q '"ask_first"' "$DEFAULT_CFG/settings.json"
 
@@ -227,6 +228,7 @@ EOF
     fi
     sleep 0.5
   done
+  echo "[drop-e2e] BG_UP=$BG_UP"
   test "$BG_UP" -eq 1
   ps | grep -Fq "Drop --background"
 
@@ -243,6 +245,7 @@ EOF
     fi
     sleep 0.3
   done
+  echo "[drop-e2e] BG_YIELDED=$BG_YIELDED"
   test "$BG_YIELDED" -eq 1
   kill -0 "$GUI_PID"
   curl -kfsS --max-time 2 "https://127.0.0.1:53317/api/localsend/v2/info" | grep -q "RenkuWidgetE2E"
@@ -257,6 +260,7 @@ EOF
     fi
     sleep 0.3
   done
+  echo "[drop-e2e] GUI_EXITED=$GUI_EXITED"
   test "$GUI_EXITED" -eq 1
   wait "$GUI_PID" 2>/dev/null || true
 
@@ -268,6 +272,7 @@ EOF
     fi
     sleep 0.5
   done
+  echo "[drop-e2e] HANDBACK_OK=$HANDBACK_OK"
   test "$HANDBACK_OK" -eq 1
 
   # Clean up: flip receive_mode to off and verify background receiver exits cleanly

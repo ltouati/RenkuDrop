@@ -353,10 +353,21 @@ pub struct DropView {
     active_drag: Option<(DragTarget, f32)>,
     icon_cache: IconCache,
     shutdown: Arc<AtomicBool>,
+    handed_off: bool,
 }
 
 impl Drop for DropView {
     fn drop(&mut self) {
+        self.shutdown_and_handoff();
+    }
+}
+
+impl DropView {
+    fn shutdown_and_handoff(&mut self) {
+        if self.handed_off {
+            return;
+        }
+        self.handed_off = true;
         self.shutdown.store(true, Ordering::SeqCst);
         self.cancel_send.store(true, Ordering::SeqCst);
         if let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take() {
@@ -495,6 +506,19 @@ impl DropView {
         })
         .detach();
 
+        let entity = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if let Some(ent) = entity.upgrade() {
+                ent.update(cx, |view, _| view.shutdown_and_handoff());
+            }
+            true
+        });
+        cx.on_app_quit(move |view, _cx| {
+            view.shutdown_and_handoff();
+            async {}
+        })
+        .detach();
+
         Self {
             focus_handle,
             theme,
@@ -546,6 +570,7 @@ impl DropView {
             active_drag: None,
             icon_cache: IconCache::new(),
             shutdown,
+            handed_off: false,
         }
     }
 
