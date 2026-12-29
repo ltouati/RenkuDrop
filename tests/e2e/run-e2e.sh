@@ -230,7 +230,7 @@ EOF
   done
   echo "[drop-e2e] BG_UP=$BG_UP"
   test "$BG_UP" -eq 1
-  ps | grep -Fq "Drop --background"
+  ps | grep -Eq "[D]rop --background"
 
   # 2. Live GUI takeover from running --background (default settings dir -> allow_bg_handoff=true)
   /boot/system/apps/Drop --light --tab receive < /dev/null > /tmp/drop_gui_takeover.log 2>&1 &
@@ -239,7 +239,7 @@ EOF
 
   BG_YIELDED=0
   for _ in $(seq 1 30); do
-    if [ -f "$DEFAULT_CFG/gui-takeover" ] && ! ps | grep -Fq "Drop --background"; then
+    if [ -f "$DEFAULT_CFG/gui-takeover" ] && ! ps | grep -Eq "[D]rop --background"; then
       BG_YIELDED=1
       break
     fi
@@ -248,7 +248,7 @@ EOF
   echo "[drop-e2e] BG_YIELDED=$BG_YIELDED"
   if [ "$BG_YIELDED" -ne 1 ]; then
     ls -la "$DEFAULT_CFG" 2>&1 || true
-    ps | grep -i Drop 2>&1 || true
+    ps | grep -i "[D]rop" 2>&1 || true
     cat /tmp/drop_gui_takeover.log 2>&1 || true
   fi
   test "$BG_YIELDED" -eq 1
@@ -271,7 +271,7 @@ EOF
 
   HANDBACK_OK=0
   for _ in $(seq 1 30); do
-    if ps | grep -Fq "Drop --background" && curl -kfsS --max-time 2 "https://127.0.0.1:53317/api/localsend/v2/info" 2>/dev/null | grep -q "RenkuWidgetE2E"; then
+    if ps | grep -Eq "[D]rop --background" && curl -kfsS --max-time 2 "https://127.0.0.1:53317/api/localsend/v2/info" 2>/dev/null | grep -q "RenkuWidgetE2E"; then
       HANDBACK_OK=1
       break
     fi
@@ -285,7 +285,7 @@ EOF
 {"alias":"RenkuWidgetE2E","receive_mode":"off","pin":null,"download_dir":"$E2E_DL","port":53317}
 EOF
   for _ in $(seq 1 25); do
-    if ! ps | grep -Fq "Drop --background"; then
+    if ! ps | grep -Eq "[D]rop --background"; then
       break
     fi
     sleep 0.3
