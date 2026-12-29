@@ -565,6 +565,21 @@ pub fn start_drop_server(
     })
 }
 
+fn graceful_close_tcp(mut sock: TcpStream) {
+    let _ = sock.shutdown(std::net::Shutdown::Write);
+    // Drain any unread inbound request body bytes (bounded) before closing so
+    // the OS does not emit a TCP RST on early 401/429/400 rejections.
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut drain = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < 64 * 1024 {
+        match sock.read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
+}
+
 fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
@@ -579,9 +594,14 @@ fn handle_connection(
         };
         let mut tls_stream = StreamOwned::new(conn, stream);
         let _ = serve_http_request(&mut tls_stream, peer_addr, fingerprint, coord_tx, event_tx);
+        tls_stream.conn.send_close_notify();
+        let _ = tls_stream.flush();
+        graceful_close_tcp(tls_stream.sock);
     } else {
         let mut plain = stream;
         let _ = serve_http_request(&mut plain, peer_addr, fingerprint, coord_tx, event_tx);
+        let _ = plain.flush();
+        graceful_close_tcp(plain);
     }
 }
 
@@ -831,14 +851,12 @@ fn write_http_response<W: Write>(
         header.push_str(&format!("Content-Type: {ct}\r\n"));
     }
     header.push_str("\r\n");
+    let mut response = Vec::with_capacity(header.len() + body.len());
+    response.extend_from_slice(header.as_bytes());
+    response.extend_from_slice(body);
     writer
-        .write_all(header.as_bytes())
-        .map_err(|e| format!("write header failed: {e}"))?;
-    if !body.is_empty() {
-        writer
-            .write_all(body)
-            .map_err(|e| format!("write body failed: {e}"))?;
-    }
+        .write_all(&response)
+        .map_err(|e| format!("write response failed: {e}"))?;
     let _ = writer.flush();
     Ok(())
 }
