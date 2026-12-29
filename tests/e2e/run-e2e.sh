@@ -189,10 +189,106 @@ EOF
   done
 }
 
+case_cli_invalid_port_rejected() {
+  RC=0
+  /boot/system/apps/Drop --port abc 2>/tmp/drop_bad_port.log || RC=$?
+  test "$RC" -ne 0
+  grep -qi "port" /tmp/drop_bad_port.log
+
+  RC=0
+  /boot/system/apps/Drop --port 0 2>/tmp/drop_zero_port.log || RC=$?
+  test "$RC" -ne 0
+  grep -qi "port" /tmp/drop_zero_port.log
+}
+
+case_widget_autospawn_and_gui_takeover_handback() {
+  DEFAULT_CFG="/boot/home/config/settings/RenkuDrop"
+  WIDGET_BIN="/boot/system/add-ons/RenkuShell/ControlCenter/renku-drop-widget"
+  DROP_SIG="application/x-vnd.RenkuOS-Drop"
+
+  e2e_kill_app "apps/Drop" 2>/dev/null || true
+  sleep 0.5
+  mkdir -p "$DEFAULT_CFG" "$E2E_DL"
+  rm -f "$DEFAULT_CFG/gui-takeover"
+  cat > "$DEFAULT_CFG/settings.json" <<EOF
+{"alias":"RenkuWidgetE2E","receive_mode":"off","pin":null,"download_dir":"$E2E_DL","port":53317}
+EOF
+
+  # 1. Real widget toggle WITHOUT RENKU_DROP_NO_LAUNCH=1 auto-spawns Drop --background
+  OUT="$("$WIDGET_BIN" --action toggle)"
+  echo "$OUT" | grep -q '"active":true'
+  grep -q '"ask_first"' "$DEFAULT_CFG/settings.json"
+
+  BG_UP=0
+  for _ in $(seq 1 30); do
+    if curl -kfsS --max-time 2 "https://127.0.0.1:53317/api/localsend/v2/info" 2>/dev/null | grep -q "RenkuWidgetE2E"; then
+      BG_UP=1
+      break
+    fi
+    sleep 0.5
+  done
+  test "$BG_UP" -eq 1
+  ps | grep -Fq "Drop --background"
+
+  # 2. Live GUI takeover from running --background (default settings dir -> allow_bg_handoff=true)
+  /boot/system/apps/Drop --light --tab receive < /dev/null > /tmp/drop_gui_takeover.log 2>&1 &
+  GUI_PID=$!
+  e2e_wait_proc "apps/Drop" 15
+
+  BG_YIELDED=0
+  for _ in $(seq 1 30); do
+    if [ -f "$DEFAULT_CFG/gui-takeover" ] && ! ps | grep -Fq "Drop --background"; then
+      BG_YIELDED=1
+      break
+    fi
+    sleep 0.3
+  done
+  test "$BG_YIELDED" -eq 1
+  kill -0 "$GUI_PID"
+  curl -kfsS --max-time 2 "https://127.0.0.1:53317/api/localsend/v2/info" | grep -q "RenkuWidgetE2E"
+
+  # 3. Clean handback to Drop --background on graceful GUI exit
+  hey "$DROP_SIG" quit >/dev/null 2>&1 || true
+  GUI_EXITED=0
+  for _ in $(seq 1 30); do
+    if ! kill -0 "$GUI_PID" 2>/dev/null; then
+      GUI_EXITED=1
+      break
+    fi
+    sleep 0.3
+  done
+  test "$GUI_EXITED" -eq 1
+  wait "$GUI_PID" 2>/dev/null || true
+
+  HANDBACK_OK=0
+  for _ in $(seq 1 30); do
+    if ps | grep -Fq "Drop --background" && curl -kfsS --max-time 2 "https://127.0.0.1:53317/api/localsend/v2/info" 2>/dev/null | grep -q "RenkuWidgetE2E"; then
+      HANDBACK_OK=1
+      break
+    fi
+    sleep 0.5
+  done
+  test "$HANDBACK_OK" -eq 1
+
+  # Clean up: flip receive_mode to off and verify background receiver exits cleanly
+  cat > "$DEFAULT_CFG/settings.json" <<EOF
+{"alias":"RenkuWidgetE2E","receive_mode":"off","pin":null,"download_dir":"$E2E_DL","port":53317}
+EOF
+  for _ in $(seq 1 25); do
+    if ! ps | grep -Fq "Drop --background"; then
+      break
+    fi
+    sleep 0.3
+  done
+  e2e_kill_app "apps/Drop" 2>/dev/null || true
+}
+
 e2e_run "Binaries, host mock check & Control Center widget 3-state cycle" case_binaries_and_widget_cycle
+e2e_run "CLI rejects invalid/zero --port arguments with non-zero exit" case_cli_invalid_port_rejected
 e2e_run "Background receiver: HTTPS+mTLS file receive, collision rename & traversal guard" case_bg_start_and_file_collision_traversal
 e2e_run "Background receiver: text snippet 204, history.json & cancel token revocation" case_bg_text_snippet_and_cancel
 e2e_run "Background receiver: live PIN reload, 401/429 lockout & receive_mode=off exit" case_bg_live_pin_lockout_and_off_exit
 e2e_run "Guest->Host --probe, multi-file + folder upload SHA-256 & --send-text" case_guest_to_host_probe_files_folder_text
 e2e_run "Guest->Host PIN enforcement (401/200) and decline rejection (403)" case_guest_to_host_pin_and_decline
 e2e_run "GUI across Send (Light FR), Receive (Dark EN) & History (Dark JA)" case_gui_all_three_tabs_and_themes
+e2e_run "Widget auto-spawns Drop --background, live GUI takeover & clean handback" case_widget_autospawn_and_gui_takeover_handback

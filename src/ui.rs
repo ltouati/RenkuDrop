@@ -34,8 +34,8 @@ use renku_drop_core::model::{
     sanitize_received_filename, save_history,
 };
 use renku_drop_core::protocol::{
-    DropServerHandle, IncomingOffer, OfferDecision, RegisterError, SendError, ServerEvent,
-    TransferProgress, probe_peer_info_checked, register_with_peer_https, send_files_to_peer,
+    DropServerHandle, IncomingOffer, OfferDecision, PeerTimeouts, RegisterError, SendError,
+    ServerEvent, TransferProgress, probe_peer_info_checked, register_with_peer, send_files_to_peer,
     send_text_to_peer, start_drop_server,
 };
 use renku_drop_core::tls::TlsIdentity;
@@ -85,6 +85,159 @@ enum PendingSendKind {
     Text(String),
 }
 
+#[derive(Debug, Clone)]
+struct ModalTextInput {
+    text: String,
+    cursor: usize,
+    selected_all: bool,
+    max_chars: usize,
+}
+
+impl ModalTextInput {
+    fn new(initial: impl Into<String>, max_chars: usize) -> Self {
+        let text = initial.into();
+        let cursor = text.chars().count();
+        Self {
+            text,
+            cursor,
+            selected_all: false,
+            max_chars,
+        }
+    }
+
+    fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    fn byte_index(&self, char_idx: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.text.len(), |(b, _)| b)
+    }
+
+    fn select_all(&mut self) {
+        if !self.text.is_empty() {
+            self.selected_all = true;
+            self.cursor = self.char_len();
+        }
+    }
+
+    fn move_left(&mut self) {
+        if self.selected_all {
+            self.selected_all = false;
+            self.cursor = 0;
+        } else {
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+    }
+
+    fn move_right(&mut self) {
+        if self.selected_all {
+            self.selected_all = false;
+            self.cursor = self.char_len();
+        } else {
+            self.cursor = (self.cursor + 1).min(self.char_len());
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.selected_all = false;
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.selected_all = false;
+        self.cursor = self.char_len();
+    }
+
+    fn backspace(&mut self) -> bool {
+        if self.selected_all {
+            self.text.clear();
+            self.cursor = 0;
+            self.selected_all = false;
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let b0 = self.byte_index(self.cursor - 1);
+        let b1 = self.byte_index(self.cursor);
+        self.text.replace_range(b0..b1, "");
+        self.cursor -= 1;
+        true
+    }
+
+    fn delete_forward(&mut self) -> bool {
+        if self.selected_all {
+            self.text.clear();
+            self.cursor = 0;
+            self.selected_all = false;
+            return true;
+        }
+        if self.cursor >= self.char_len() {
+            return false;
+        }
+        let b0 = self.byte_index(self.cursor);
+        let b1 = self.byte_index(self.cursor + 1);
+        self.text.replace_range(b0..b1, "");
+        true
+    }
+
+    fn insert_str(&mut self, raw: &str) -> bool {
+        let clean: String = raw
+            .chars()
+            .filter(|&ch| !is_unsafe_display_char(ch))
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        if self.selected_all {
+            self.text.clear();
+            self.cursor = 0;
+            self.selected_all = false;
+        }
+        let rem = self.max_chars.saturating_sub(self.char_len());
+        let to_insert: String = clean.chars().take(rem).collect();
+        let added = to_insert.chars().count();
+        if added == 0 {
+            return false;
+        }
+        let b = self.byte_index(self.cursor.min(self.char_len()));
+        self.text.insert_str(b, &to_insert);
+        self.cursor = (self.cursor + added).min(self.char_len());
+        true
+    }
+
+    fn copy_text(&self) -> Option<String> {
+        (!self.text.is_empty()).then(|| self.text.clone())
+    }
+
+    fn cut_text(&mut self) -> Option<String> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let taken = std::mem::take(&mut self.text);
+        self.cursor = 0;
+        self.selected_all = false;
+        Some(taken)
+    }
+
+    fn display_with_caret(&self, placeholder: &str, masked: bool) -> (String, bool) {
+        if self.text.is_empty() {
+            return (format!("{placeholder}|"), true);
+        }
+        let len = self.char_len();
+        let c = self.cursor.min(len);
+        if masked {
+            (format!("{}|{}", "•".repeat(c), "•".repeat(len - c)), false)
+        } else {
+            let b = self.byte_index(c);
+            (format!("{}|{}", &self.text[..b], &self.text[b..]), false)
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ActiveDialog {
     IncomingOffer {
@@ -94,19 +247,19 @@ enum ActiveDialog {
     EnterPin {
         peer: PeerDevice,
         kind: PendingSendKind,
-        pin: String,
+        pin: ModalTextInput,
         error: Option<String>,
     },
     ConnectIp {
-        input: String,
+        input: ModalTextInput,
         error: Option<String>,
     },
     RenameDevice {
-        input: String,
+        input: ModalTextInput,
         error: Option<String>,
     },
     ConfigurePin {
-        input: String,
+        input: ModalTextInput,
     },
 }
 
@@ -620,13 +773,39 @@ impl DropView {
                     {
                         self.active_progress = None;
                     }
+                    if matches!(
+                        &self.dialog,
+                        Some(ActiveDialog::IncomingOffer { offer, .. }) if offer.offer_id == sid
+                    ) {
+                        if let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take()
+                        {
+                            let _ = offer.reply_tx.send(OfferDecision::Decline);
+                        }
+                        self.set_toast(self.catalog.tr("Transfer canceled").to_string(), cx);
+                    }
                 }
                 ServerEvent::Completed(entry) => {
                     self.active_progress = None;
-                    if let Some(ActiveDialog::IncomingOffer { received_at, .. }) = &self.dialog
-                        && received_at.elapsed() >= Duration::from_secs(59)
+                    let dismiss_offer = match &self.dialog {
+                        Some(ActiveDialog::IncomingOffer { offer, received_at }) => {
+                            entry.id == offer.offer_id
+                                || (entry.direction == TransferDirection::Received
+                                    && matches!(
+                                        entry.outcome,
+                                        TransferOutcome::Canceled
+                                            | TransferOutcome::Declined
+                                            | TransferOutcome::Failed
+                                    )
+                                    && entry.peer_ip == offer.sender_ip
+                                    && entry.peer_alias == offer.sender_alias)
+                                || received_at.elapsed() >= Duration::from_secs(59)
+                        }
+                        _ => false,
+                    };
+                    if dismiss_offer
+                        && let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take()
                     {
-                        self.dialog = None;
+                        let _ = offer.reply_tx.send(OfferDecision::Decline);
                     }
                     let msg = match entry.outcome {
                         TransferOutcome::Completed => self.catalog.tr("Transfer complete").to_string(),
@@ -681,6 +860,9 @@ impl DropView {
             return;
         }
         self.clear_transient_state();
+        if !matches!(target, ContextMenuTarget::Snippet) {
+            self.snippet_focused = false;
+        }
         self.context_menu = Some(ContextMenuState {
             x: pos_x,
             y: pos_y,
@@ -815,7 +997,7 @@ impl DropView {
                             view.dialog = Some(ActiveDialog::EnterPin {
                                 peer,
                                 kind,
-                                pin: String::new(),
+                                pin: ModalTextInput::new("", 16),
                                 error: None,
                             });
                         } else {
@@ -898,29 +1080,38 @@ impl DropView {
         } else {
             0
         };
+        let use_https = self.use_https;
         let local_ann = build_announcement(
             &self.settings.alias,
             &own_fp,
             announced_port,
-            if self.use_https { "https" } else { "http" },
+            if use_https { "https" } else { "http" },
             false,
         );
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    match register_with_peer_https(
+                    match register_with_peer(
                         &ip,
                         port,
+                        use_https,
+                        None,
                         Some(&client_id),
                         &local_ann,
-                        Duration::from_secs(3),
-                        Duration::from_secs(5),
+                        PeerTimeouts {
+                            connect: Duration::from_secs(3),
+                            io: Duration::from_secs(5),
+                        },
                     ) {
                         Ok(peer) => Ok(peer),
-                        Err(RegisterError::HttpStatus(404 | 405)) => {
-                            probe_peer_info_checked(&ip, port, true, Some(&own_fp), Some(&client_id))
-                        }
+                        Err(RegisterError::HttpStatus(404 | 405)) => probe_peer_info_checked(
+                            &ip,
+                            port,
+                            use_https,
+                            Some(&own_fp),
+                            Some(&client_id),
+                        ),
                         Err(err) => Err(err.to_string()),
                     }
                 })
@@ -963,7 +1154,7 @@ impl DropView {
             DropCmd::ConnectByIp => {
                 self.clear_transient_state();
                 self.dialog = Some(ActiveDialog::ConnectIp {
-                    input: String::new(),
+                    input: ModalTextInput::new("", 64),
                     error: None,
                 });
             }
@@ -1033,13 +1224,13 @@ impl DropView {
             DropCmd::ConfigurePin => {
                 self.clear_transient_state();
                 self.dialog = Some(ActiveDialog::ConfigurePin {
-                    input: self.settings.pin.clone().unwrap_or_default(),
+                    input: ModalTextInput::new(self.settings.pin.clone().unwrap_or_default(), 16),
                 });
             }
             DropCmd::RenameDevice => {
                 self.clear_transient_state();
                 self.dialog = Some(ActiveDialog::RenameDevice {
-                    input: self.settings.alias.clone(),
+                    input: ModalTextInput::new(self.settings.alias.clone(), 48),
                     error: None,
                 });
             }
@@ -1058,10 +1249,66 @@ impl DropView {
         cx.notify();
     }
 
+    fn handle_modal_input_key(
+        input: &mut ModalTextInput,
+        error: Option<&mut Option<String>>,
+        key: &str,
+        key_char: Option<&str>,
+        cmd_mod: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut edited = false;
+        if cmd_mod {
+            match key {
+                "a" => input.select_all(),
+                "c" => {
+                    if let Some(txt) = input.copy_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    }
+                }
+                "x" => {
+                    if let Some(txt) = input.cut_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        edited = true;
+                    }
+                }
+                "v" => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(txt) = item.text()
+                        && txt.len() <= 256
+                    {
+                        edited = input.insert_str(&sanitize_display_text(&txt));
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            match key {
+                "left" => input.move_left(),
+                "right" => input.move_right(),
+                "home" => input.move_home(),
+                "end" => input.move_end(),
+                "backspace" => edited = input.backspace(),
+                "delete" => edited = input.delete_forward(),
+                _ => {
+                    if let Some(kc) = key_char {
+                        edited = input.insert_str(kc);
+                    }
+                }
+            }
+        }
+        if edited && let Some(err) = error {
+            *err = None;
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key_lower = event.keystroke.key.to_ascii_lowercase();
         let key = key_lower.as_str();
         let mods = event.keystroke.modifiers;
+        #[cfg(target_os = "haiku")]
+        let cmd_mod = mods.platform || mods.control;
+        #[cfg(not(target_os = "haiku"))]
         let cmd_mod = mods.alt || mods.control || mods.platform;
 
         // 1. Active modal dialog captures keyboard
@@ -1080,78 +1327,19 @@ impl DropView {
                 cx.notify();
                 return;
             }
-            let paste_single_line = |target: &mut String, max_len: usize, cx: &mut Context<Self>| {
-                if let Some(item) = cx.read_from_clipboard()
-                    && let Some(txt) = item.text()
-                    && txt.len() <= 256
-                {
-                    let rem = max_len.saturating_sub(target.chars().count());
-                    for ch in sanitize_display_text(&txt).chars().take(rem) {
-                        target.push(ch);
-                    }
-                }
-            };
+            let key_char = event.keystroke.key_char.as_deref();
             match self.dialog.as_mut() {
                 Some(ActiveDialog::EnterPin { pin, error, .. }) => {
-                    if cmd_mod && key == "v" {
-                        paste_single_line(pin, 16, cx);
-                        *error = None;
-                    } else if key == "backspace" {
-                        pin.pop();
-                        *error = None;
-                    } else if !cmd_mod && let Some(ref kc) = event.keystroke.key_char {
-                        for ch in kc.chars() {
-                            if !is_unsafe_display_char(ch) && pin.chars().count() < 16 {
-                                pin.push(ch);
-                                *error = None;
-                            }
-                        }
-                    }
+                    Self::handle_modal_input_key(pin, Some(error), key, key_char, cmd_mod, cx);
                 }
                 Some(ActiveDialog::ConnectIp { input, error }) => {
-                    if cmd_mod && key == "v" {
-                        paste_single_line(input, 64, cx);
-                        *error = None;
-                    } else if key == "backspace" {
-                        input.pop();
-                        *error = None;
-                    } else if !cmd_mod && let Some(ref kc) = event.keystroke.key_char {
-                        for ch in kc.chars() {
-                            if !is_unsafe_display_char(ch) && input.chars().count() < 64 {
-                                input.push(ch);
-                                *error = None;
-                            }
-                        }
-                    }
+                    Self::handle_modal_input_key(input, Some(error), key, key_char, cmd_mod, cx);
                 }
                 Some(ActiveDialog::RenameDevice { input, error }) => {
-                    if cmd_mod && key == "v" {
-                        paste_single_line(input, 48, cx);
-                        *error = None;
-                    } else if key == "backspace" {
-                        input.pop();
-                        *error = None;
-                    } else if !cmd_mod && let Some(ref kc) = event.keystroke.key_char {
-                        for ch in kc.chars() {
-                            if !is_unsafe_display_char(ch) && input.chars().count() < 48 {
-                                input.push(ch);
-                                *error = None;
-                            }
-                        }
-                    }
+                    Self::handle_modal_input_key(input, Some(error), key, key_char, cmd_mod, cx);
                 }
                 Some(ActiveDialog::ConfigurePin { input }) => {
-                    if cmd_mod && key == "v" {
-                        paste_single_line(input, 16, cx);
-                    } else if key == "backspace" {
-                        input.pop();
-                    } else if !cmd_mod && let Some(ref kc) = event.keystroke.key_char {
-                        for ch in kc.chars() {
-                            if !is_unsafe_display_char(ch) && input.chars().count() < 16 {
-                                input.push(ch);
-                            }
-                        }
-                    }
+                    Self::handle_modal_input_key(input, None, key, key_char, cmd_mod, cx);
                 }
                 _ => {}
             }
@@ -1248,18 +1436,16 @@ impl DropView {
                 let _ = offer.reply_tx.send(OfferDecision::Accept);
             }
             Some(ActiveDialog::EnterPin { peer, kind, pin, .. }) => {
-                let clean = sanitize_pin(&pin);
+                let clean = sanitize_pin(&pin.text);
                 self.start_send_kind(peer, kind, clean, cx);
             }
             Some(ActiveDialog::ConnectIp { input, error }) => {
-                self.dialog = Some(ActiveDialog::ConnectIp {
-                    input: input.clone(),
-                    error,
-                });
-                self.connect_by_ip(&input, cx);
+                let raw = input.text.clone();
+                self.dialog = Some(ActiveDialog::ConnectIp { input, error });
+                self.connect_by_ip(&raw, cx);
             }
             Some(ActiveDialog::RenameDevice { input, .. }) => {
-                let clean = sanitize_alias(&input);
+                let clean = sanitize_alias(&input.text);
                 if clean.is_empty() {
                     self.dialog = Some(ActiveDialog::RenameDevice {
                         input,
@@ -1271,7 +1457,7 @@ impl DropView {
                 }
             }
             Some(ActiveDialog::ConfigurePin { input }) => {
-                self.settings.pin = sanitize_pin(&input);
+                self.settings.pin = sanitize_pin(&input.text);
                 self.persist_settings();
             }
             None => {}
@@ -1733,6 +1919,7 @@ impl DropView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_transient_state();
                                 this.tab = DropTab::Receive;
+                                this.snippet_focused = false;
                                 cx.notify();
                             }))
                             .child(format!("{}  ·  {}", self.settings.alias, self.local_ip)),
@@ -2201,6 +2388,15 @@ impl DropView {
             .h(px(height))
             .flex()
             .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.snippet_focused {
+                        this.snippet_focused = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .w(px(left_w))
@@ -2717,6 +2913,7 @@ impl DropView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
                     this.context_menu = None;
                     this.snippet_focused = true;
                     let last = this.snippet.lines.len().saturating_sub(1);
@@ -3769,12 +3966,15 @@ impl DropView {
                 ))
             }
             ActiveDialog::EnterPin { pin, error, .. } => {
-                let masked = if pin.is_empty() {
-                    format!("{}|", self.catalog.tr("PIN…"))
-                } else {
-                    format!("{}|", "•".repeat(pin.chars().count()))
-                };
-                let body = self.text_input_modal_body(pal, s, masked, pin.is_empty(), error.as_deref());
+                let (masked, is_ph) = pin.display_with_caret(self.catalog.tr("PIN…"), true);
+                let body = self.text_input_modal_body(
+                    pal,
+                    s,
+                    masked,
+                    is_ph,
+                    pin.selected_all,
+                    error.as_deref(),
+                );
                 let spec = DialogSpec::new(self.catalog.tr("Enter Recipient PIN"))
                     .subtitle(self.catalog.tr("This device requires a PIN to accept transfers."))
                     .action(DialogAction::standard(self.catalog.tr("Cancel")))
@@ -3797,12 +3997,16 @@ impl DropView {
                 ))
             }
             ActiveDialog::ConnectIp { input, error } => {
-                let display = if input.is_empty() {
-                    format!("{}|", self.catalog.tr("IP address…"))
-                } else {
-                    format!("{input}|")
-                };
-                let body = self.text_input_modal_body(pal, s, display, input.is_empty(), error.as_deref());
+                let (display, is_ph) =
+                    input.display_with_caret(self.catalog.tr("IP address…"), false);
+                let body = self.text_input_modal_body(
+                    pal,
+                    s,
+                    display,
+                    is_ph,
+                    input.selected_all,
+                    error.as_deref(),
+                );
                 let spec = DialogSpec::new(self.catalog.tr("Connect by IP"))
                     .subtitle(self.catalog.tr("Enter a LocalSend or Drop IP address (e.g. 192.168.1.25 or 192.168.1.25:53317)."))
                     .action(DialogAction::standard(self.catalog.tr("Cancel")))
@@ -3825,12 +4029,16 @@ impl DropView {
                 ))
             }
             ActiveDialog::RenameDevice { input, error } => {
-                let display = if input.is_empty() {
-                    format!("{}|", self.catalog.tr("Device name…"))
-                } else {
-                    format!("{input}|")
-                };
-                let body = self.text_input_modal_body(pal, s, display, input.is_empty(), error.as_deref());
+                let (display, is_ph) =
+                    input.display_with_caret(self.catalog.tr("Device name…"), false);
+                let body = self.text_input_modal_body(
+                    pal,
+                    s,
+                    display,
+                    is_ph,
+                    input.selected_all,
+                    error.as_deref(),
+                );
                 let spec = DialogSpec::new(self.catalog.tr("Rename Device"))
                     .subtitle(self.catalog.tr("Choose how this RenkuOS device appears to nearby devices."))
                     .action(DialogAction::standard(self.catalog.tr("Cancel")))
@@ -3853,12 +4061,9 @@ impl DropView {
                 ))
             }
             ActiveDialog::ConfigurePin { input } => {
-                let display = if input.is_empty() {
-                    format!("{}|", self.catalog.tr("PIN…"))
-                } else {
-                    format!("{}|", "•".repeat(input.chars().count()))
-                };
-                let body = self.text_input_modal_body(pal, s, display, input.is_empty(), None);
+                let (display, is_ph) = input.display_with_caret(self.catalog.tr("PIN…"), true);
+                let body =
+                    self.text_input_modal_body(pal, s, display, is_ph, input.selected_all, None);
                 let spec = DialogSpec::new(self.catalog.tr("Set Receive PIN"))
                     .subtitle(self.catalog.tr("Require a PIN before accepting incoming transfers. Leave empty to disable."))
                     .action(DialogAction::standard(self.catalog.tr("Cancel")))
@@ -3889,6 +4094,7 @@ impl DropView {
         s: f32,
         text: String,
         is_placeholder: bool,
+        selected_all: bool,
         error: Option<&str>,
     ) -> gpui::Div {
         div()
@@ -3913,7 +4119,13 @@ impl DropView {
                     .items_center()
                     .text_sm()
                     .text_color(rgb(if is_placeholder { pal.muted } else { pal.text }))
-                    .child(text),
+                    .child(
+                        div()
+                            .when(selected_all && !is_placeholder, |d| {
+                                d.px(px(2.0)).rounded(px(2.0)).bg(rgb(pal.accent_soft))
+                            })
+                            .child(text),
+                    ),
             )
             .children(error.map(|e| {
                 div()
@@ -4262,5 +4474,1595 @@ mod tests {
             &PendingSendKind::Text("old sent text".into()),
         );
         assert_eq!(snippet.text(), "newly typed");
+    }
+
+    mod headless_ui_tests {
+        use super::*;
+        use gpui::{
+            AppContext, Application, Bounds, Keystroke, Modifiers, PlatformInput, Point,
+            WindowBounds, WindowOptions, size,
+        };
+        use gpui_renku::RenkuPlatform;
+        use renku_drop_core::model::{FileDto, random_hex};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn mouse_down_clicks(button: MouseButton, x: f32, y: f32, click_count: usize) -> PlatformInput {
+            PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position: Point::new(px(x), px(y)),
+                modifiers: Modifiers::default(),
+                click_count,
+                first_mouse: false,
+            })
+        }
+
+        fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+            mouse_down_clicks(button, x, y, 1)
+        }
+
+        fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+            PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position: Point::new(px(x), px(y)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            })
+        }
+
+        fn key_event(key: &str, key_char: Option<&str>, mods: Modifiers) -> PlatformInput {
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: mods,
+                    key: key.to_string(),
+                    key_char: key_char.map(String::from),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            })
+        }
+
+        fn key_down(key: &str) -> PlatformInput {
+            key_event(key, None, Modifiers::default())
+        }
+
+        fn shift_key(key: &str) -> PlatformInput {
+            key_event(
+                key,
+                None,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            )
+        }
+
+        fn alt_key(key: &str) -> PlatformInput {
+            key_event(
+                key,
+                None,
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            )
+        }
+
+        fn ctrl_key(key: &str) -> PlatformInput {
+            key_event(
+                key,
+                None,
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+            )
+        }
+
+        fn type_char(ch: char) -> PlatformInput {
+            let s = ch.to_string();
+            key_event(&s, Some(&s), Modifiers::default())
+        }
+
+        fn make_temp_dir(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "renku_drop_ui_{tag}_{}_{}",
+                std::process::id(),
+                random_hex(6).unwrap()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn make_test_peer(alias: &str, ip: &str, port: u16, fp: &str, proto: &str) -> PeerDevice {
+            PeerDevice {
+                alias: alias.into(),
+                version: LOCALSEND_PROTOCOL_VERSION.into(),
+                device_model: "Desktop".into(),
+                device_type: "desktop".into(),
+                fingerprint: fp.into(),
+                ip: ip.into(),
+                port,
+                protocol: proto.into(),
+                last_seen_epoch: now_epoch_secs(),
+            }
+        }
+
+        fn click_left(cx: &mut gpui::AsyncApp, win: gpui::AnyWindowHandle, x: f32, y: f32) {
+            let _ = cx.update_window(win, |_, window, cx| {
+                window.dispatch_event(mouse_down(MouseButton::Left, x, y), cx);
+            });
+            let _ = cx.update_window(win, |_, window, cx| {
+                window.dispatch_event(mouse_up(MouseButton::Left, x, y), cx);
+            });
+        }
+
+        fn dispatch_ev(cx: &mut gpui::AsyncApp, win: gpui::AnyWindowHandle, ev: PlatformInput) {
+            let _ = cx.update_window(win, |_, window, cx| {
+                window.dispatch_event(ev, cx);
+            });
+        }
+
+        fn draw_win(cx: &mut gpui::AsyncApp, win: gpui::AnyWindowHandle) {
+            let _ = cx.update_window(win, |_, window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+
+        fn type_str(cx: &mut gpui::AsyncApp, win: gpui::AnyWindowHandle, text: &str) {
+            for ch in text.chars() {
+                dispatch_ev(cx, win, type_char(ch));
+            }
+        }
+
+        #[test]
+        fn headless_tab_navigation_pill_device_name_and_outside_blur() {
+            let tmp = make_temp_dir("tabs_blur");
+            let dl = tmp.join("dl");
+            std::fs::create_dir_all(&dl).unwrap();
+            DropSettings {
+                alias: "HostA".into(),
+                receive_mode: ReceiveMode::AskFirst,
+                pin: None,
+                download_dir: dl.clone(),
+                port: 53317,
+            }
+            .save_to_dir(&tmp)
+            .unwrap();
+
+            let platform = RenkuPlatform::new_headless_software(200);
+            let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let passed_app = passed.clone();
+            let cfg_dir = tmp.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let bounds = Bounds::centered(None, size(px(960.0), px(620.0)), cx);
+                let launch = DropLaunchConfig {
+                    settings_dir: cfg_dir,
+                    download_dir_override: Some(dl),
+                    port_override: Some(0),
+                    use_https: true,
+                    allow_bg_handoff: false,
+                    initial_tab: DropTab::Send,
+                    initial_files: Vec::new(),
+                };
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let theme = HaikuTheme::light();
+                        let catalog = Catalog::load(Some("en"));
+                        cx.new(|cx| DropView::new(theme, catalog, launch, window, cx))
+                    },
+                );
+                let passed_win = passed_app.clone();
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: gpui::AnyWindowHandle = handle.into();
+                    let menu_h = handle
+                        .update(cx, |v, _, _| renku_menu_bar_height(&v.theme))
+                        .unwrap();
+                    let top_y = menu_h + 25.0;
+
+                    // Add a dummy peer so we can click a peer card to verify blur too
+                    let _ = handle.update(cx, |v, _, _| {
+                        v.peers.push(make_test_peer(
+                            "PeerOne",
+                            "127.0.0.1",
+                            54000,
+                            &"b".repeat(64),
+                            "https",
+                        ));
+                    });
+                    draw_win(cx, win);
+
+                    // 1. Click tab-receive, tab-history, tab-send
+                    click_left(cx, win, 108.0, top_y);
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::Receive);
+                    draw_win(cx, win);
+
+                    click_left(cx, win, 178.0, top_y);
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::History);
+                    draw_win(cx, win);
+
+                    click_left(cx, win, 42.0, top_y);
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::Send);
+                    draw_win(cx, win);
+
+                    // 2. Keyboard Alt+2 / Alt+3 / Alt+1
+                    dispatch_ev(cx, win, alt_key("2"));
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::Receive);
+                    dispatch_ev(cx, win, alt_key("3"));
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::History);
+                    dispatch_ev(cx, win, alt_key("1"));
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::Send);
+                    draw_win(cx, win);
+
+                    // 3. Focus snippet editor, then click pill-device-name -> Receive tab & snippet_focused == false (Bug 1a)
+                    let (sx, sy) = handle
+                        .update(cx, |v, _, _| (v.snippet_text_origin_x + 15.0, v.snippet_body_origin_y + 10.0))
+                        .unwrap();
+                    click_left(cx, win, sx, sy);
+                    assert!(handle.update(cx, |v, _, _| v.snippet_focused).unwrap());
+                    draw_win(cx, win);
+
+                    click_left(cx, win, 890.0, top_y);
+                    let (tab_after, focused_after) = handle
+                        .update(cx, |v, _, _| (v.tab, v.snippet_focused))
+                        .unwrap();
+                    assert_eq!(tab_after, DropTab::Receive, "pill-device-name must switch to Receive");
+                    assert!(!focused_after, "pill-device-name click must clear snippet_focused");
+
+                    // 4. Switch via View menu -> Receive, History, Send
+                    draw_win(cx, win);
+                    // Open View menu (3rd menu item on menu bar)
+                    click_left(cx, win, 90.0, menu_h * 0.5);
+                    draw_win(cx, win);
+                    assert_eq!(handle.update(cx, |v, _, _| v.menu_bar.open_menu).unwrap(), Some(2));
+                    // Item 2: History
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, 105.0, menu_h + 60.0));
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::History);
+                    draw_win(cx, win);
+
+                    click_left(cx, win, 90.0, menu_h * 0.5);
+                    draw_win(cx, win);
+                    // Item 1: Receive
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, 105.0, menu_h + 38.0));
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::Receive);
+                    draw_win(cx, win);
+
+                    click_left(cx, win, 90.0, menu_h * 0.5);
+                    draw_win(cx, win);
+                    // Item 0: Send
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, 105.0, menu_h + 16.0));
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::Send);
+                    draw_win(cx, win);
+
+                    // 5. Clicking outside snippet-editor-box blurs snippet_focused (Bug 1b)
+                    // 5a. Queue pane click
+                    click_left(cx, win, sx, sy);
+                    assert!(handle.update(cx, |v, _, _| v.snippet_focused).unwrap());
+                    click_left(cx, win, 180.0, menu_h + 180.0);
+                    assert!(
+                        !handle.update(cx, |v, _, _| v.snippet_focused).unwrap(),
+                        "clicking queue pane must clear snippet_focused"
+                    );
+
+                    // 5b. Peer card click
+                    click_left(cx, win, sx, sy);
+                    assert!(handle.update(cx, |v, _, _| v.snippet_focused).unwrap());
+                    click_left(cx, win, 560.0, menu_h + 150.0);
+                    assert!(
+                        !handle.update(cx, |v, _, _| v.snippet_focused).unwrap(),
+                        "clicking peer card must clear snippet_focused"
+                    );
+
+                    // 5c. Empty Send tab background click
+                    click_left(cx, win, sx, sy);
+                    assert!(handle.update(cx, |v, _, _| v.snippet_focused).unwrap());
+                    click_left(cx, win, 700.0, menu_h + 400.0);
+                    assert!(
+                        !handle.update(cx, |v, _, _| v.snippet_focused).unwrap(),
+                        "clicking empty Send tab background must clear snippet_focused"
+                    );
+
+                    passed_win.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            assert!(passed.get(), "headless tab navigation & blur test must finish");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn headless_modals_bugs_connect_ip_plain_http_early_cancel_and_text_shortcuts() {
+            let tmp = make_temp_dir("modals_bugs");
+            let dl = tmp.join("dl");
+            let peer_dl = tmp.join("peer_dl");
+            std::fs::create_dir_all(&dl).unwrap();
+            std::fs::create_dir_all(&peer_dl).unwrap();
+
+            // Start an in-process plain-HTTP peer server to verify Bug 3 (--plain-http in connect_by_ip)
+            let peer_id = TlsIdentity::generate_ephemeral().unwrap();
+            let (peer_ev_tx, _peer_ev_rx) = mpsc::sync_channel(32);
+            let mut peer_srv = start_drop_server(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                peer_id,
+                DropSettings {
+                    alias: "PlainPeer".into(),
+                    receive_mode: ReceiveMode::QuickSave,
+                    pin: None,
+                    download_dir: peer_dl,
+                    port: 53317,
+                },
+                false,
+                peer_ev_tx,
+            )
+            .unwrap();
+            let peer_port = peer_srv.local_addr.port();
+
+            let platform = RenkuPlatform::new_headless_software(400);
+            let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let passed_app = passed.clone();
+            let cfg_dir = tmp.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let bounds = Bounds::centered(None, size(px(960.0), px(620.0)), cx);
+                let launch = DropLaunchConfig {
+                    settings_dir: cfg_dir,
+                    download_dir_override: Some(dl),
+                    port_override: Some(0),
+                    use_https: false,
+                    allow_bg_handoff: false,
+                    initial_tab: DropTab::Send,
+                    initial_files: Vec::new(),
+                };
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let theme = HaikuTheme::light();
+                        let catalog = Catalog::load(Some("en"));
+                        cx.new(|cx| DropView::new(theme, catalog, launch, window, cx))
+                    },
+                );
+                let passed_win = passed_app.clone();
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: gpui::AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+
+                    // --- Bug 5: Modal shortcuts (Alt/Ctrl+A, C, X) & Left/Right/Home/End cursor navigation ---
+                    let _ = handle.update(cx, |v, win, cx| {
+                        v.dispatch_cmd(DropCmd::RenameDevice, win, cx);
+                    });
+                    draw_win(cx, win);
+                    // Select All + type replaces existing device name
+                    dispatch_ev(cx, win, ctrl_key("a"));
+                    type_str(cx, win, "Renku");
+                    // Home -> insert "My" -> "MyRenku"
+                    dispatch_ev(cx, win, key_down("home"));
+                    type_str(cx, win, "My");
+                    // Right x 2 -> insert "-" -> "MyRe-nku"? No: cursor is at 2 ("My|Renku"), Right x 2 -> "MyRe|nku"
+                    dispatch_ev(cx, win, key_down("right"));
+                    dispatch_ev(cx, win, key_down("right"));
+                    dispatch_ev(cx, win, key_down("left"));
+                    // Cursor at 3 ("MyR|enku"), End -> "MyRenku|"
+                    dispatch_ev(cx, win, key_down("end"));
+                    type_str(cx, win, "1");
+                    // Copy ("MyRenku1"), Cut (clears & puts on clipboard), Paste back
+                    dispatch_ev(cx, win, ctrl_key("c"));
+                    dispatch_ev(cx, win, ctrl_key("x"));
+                    dispatch_ev(cx, win, ctrl_key("v"));
+                    dispatch_ev(cx, win, key_down("enter"));
+                    let saved_alias = handle.update(cx, |v, _, _| v.settings.alias.clone()).unwrap();
+                    assert_eq!(
+                        saved_alias, "MyRenku1",
+                        "RenameDevice modal must support Ctrl+A/C/X/V and Home/End/Left/Right cursor editing"
+                    );
+
+                    // --- Bug 3: Connect by IP honors --plain-http (self.use_https == false) ---
+                    let _ = handle.update(cx, |v, win, cx| {
+                        v.dispatch_cmd(DropCmd::ConnectByIp, win, cx);
+                    });
+                    draw_win(cx, win);
+                    type_str(cx, win, &format!("127.0.0.1:{peer_port}"));
+                    dispatch_ev(cx, win, key_down("enter"));
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        let done = handle.update(cx, |v, _, _| !v.probing_ip).unwrap();
+                        if done {
+                            break;
+                        }
+                    }
+                    let (dlg_none, found_plain) = handle
+                        .update(cx, |v, _, _| {
+                            (
+                                v.dialog.is_none(),
+                                v.peers.iter().any(|p| p.alias == "PlainPeer" && !p.is_https()),
+                            )
+                        })
+                        .unwrap();
+                    assert!(
+                        dlg_none && found_plain,
+                        "Connect by IP must honor --plain-http and connect to PlainPeer"
+                    );
+
+                    // --- Bug 4: IncomingOffer dismissed immediately on early sender cancel ---
+                    let (srv_tx, srv_rx) = mpsc::sync_channel::<ServerEvent>(16);
+                    let _ = handle.update(cx, |v, _, _| {
+                        v.server_rx = srv_rx;
+                    });
+                    let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+                    srv_tx
+                        .send(ServerEvent::IncomingOffer(IncomingOffer {
+                            offer_id: "early-cancel-42".into(),
+                            sender_alias: "SenderPhone".into(),
+                            sender_ip: "127.0.0.1".into(),
+                            sender_fingerprint: "c".repeat(64),
+                            files: vec![FileDto {
+                                id: "f1".into(),
+                                file_name: "photo.jpg".into(),
+                                size: 2048,
+                                file_type: "image/jpeg".into(),
+                                sha256: None,
+                                preview: None,
+                            }],
+                            total_bytes: 2048,
+                            text_preview: None,
+                            reply_tx,
+                        }))
+                        .unwrap();
+                    let _ = handle.update(cx, |v, _, cx| {
+                        v.poll_events(cx);
+                    });
+                    assert!(
+                        handle
+                            .update(cx, |v, _, _| matches!(v.dialog, Some(ActiveDialog::IncomingOffer { .. })))
+                            .unwrap()
+                    );
+
+                    // Immediately send early cancel Completed event (< 1s elapsed, NOT 59s!)
+                    srv_tx
+                        .send(ServerEvent::Completed(TransferHistoryEntry {
+                            id: "early-cancel-42".into(),
+                            direction: TransferDirection::Received,
+                            outcome: TransferOutcome::Canceled,
+                            peer_alias: "SenderPhone".into(),
+                            peer_ip: "127.0.0.1".into(),
+                            summary: "photo.jpg".into(),
+                            file_count: 1,
+                            total_bytes: 2048,
+                            saved_paths: Vec::new(),
+                            text_preview: None,
+                            timestamp_epoch: now_epoch_secs(),
+                        }))
+                        .unwrap();
+                    let (dismissed, has_toast) = handle
+                        .update(cx, |v, _, cx| {
+                            v.poll_events(cx);
+                            (v.dialog.is_none(), v.status_toast.is_some())
+                        })
+                        .unwrap();
+                    assert!(
+                        dismissed,
+                        "IncomingOffer modal must dismiss immediately on early sender cancel"
+                    );
+                    assert!(has_toast, "Early sender cancel must show status toast");
+
+                    passed_win.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            peer_srv.stop();
+            assert!(passed.get(), "headless modal bug regression tests must finish");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn headless_snippet_editor_full_interaction() {
+            let tmp = make_temp_dir("snippet_full");
+            let dl = tmp.join("dl");
+            std::fs::create_dir_all(&dl).unwrap();
+
+            let platform = RenkuPlatform::new_headless_software(250);
+            let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let passed_app = passed.clone();
+            let cfg_dir = tmp.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let bounds = Bounds::centered(None, size(px(960.0), px(620.0)), cx);
+                let launch = DropLaunchConfig {
+                    settings_dir: cfg_dir,
+                    download_dir_override: Some(dl),
+                    port_override: Some(0),
+                    use_https: true,
+                    allow_bg_handoff: false,
+                    initial_tab: DropTab::Send,
+                    initial_files: Vec::new(),
+                };
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let theme = HaikuTheme::light();
+                        let catalog = Catalog::load(Some("en"));
+                        cx.new(|cx| DropView::new(theme, catalog, launch, window, cx))
+                    },
+                );
+                let passed_win = passed_app.clone();
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: gpui::AnyWindowHandle = handle.into();
+                    let menu_h = handle
+                        .update(cx, |v, _, _| renku_menu_bar_height(&v.theme))
+                        .unwrap();
+                    draw_win(cx, win);
+
+                    // 1. Focus snippet editor by clicking inside snippet-editor-box
+                    let (sx, sy) = handle
+                        .update(cx, |v, _, _| {
+                            (v.snippet_text_origin_x + 12.0, v.snippet_body_origin_y + 8.0)
+                        })
+                        .unwrap();
+                    click_left(cx, win, sx, sy);
+                    assert!(handle.update(cx, |v, _, _| v.snippet_focused).unwrap());
+
+                    // 2. Type long text that soft-wraps across multiple visual rows
+                    let long_text = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november";
+                    type_str(cx, win, long_text);
+                    draw_win(cx, win);
+                    let (txt, vrows) = handle
+                        .update(cx, |v, _, _| (v.snippet.text(), v.snippet_visual_rows.len()))
+                        .unwrap();
+                    assert_eq!(txt, long_text);
+                    assert!(vrows >= 2, "long snippet line must soft-wrap into >= 2 visual rows (got {vrows})");
+
+                    // 3. Alt+A selects all, Alt+C copies, Alt+X cuts, Alt+V pastes back
+                    dispatch_ev(cx, win, alt_key("a"));
+                    assert_eq!(
+                        handle.update(cx, |v, _, _| v.snippet.selected_text()).unwrap().as_deref(),
+                        Some(long_text)
+                    );
+                    dispatch_ev(cx, win, alt_key("c"));
+                    let clip_c = cx.update(|cx| cx.read_from_clipboard().and_then(|i| i.text()));
+                    assert_eq!(clip_c.as_deref(), Some(long_text));
+
+                    dispatch_ev(cx, win, alt_key("x"));
+                    assert!(handle.update(cx, |v, _, _| v.snippet.is_empty()).unwrap());
+
+                    dispatch_ev(cx, win, alt_key("v"));
+                    assert_eq!(handle.update(cx, |v, _, _| v.snippet.text()).unwrap(), long_text);
+                    draw_win(cx, win);
+
+                    // 4. btn-clear-snippet clears buffer
+                    click_left(cx, win, 392.0, menu_h + 448.0 - 22.0);
+                    let cleared = handle.update(cx, |v, _, _| v.snippet.is_empty()).unwrap();
+                    if !cleared {
+                        // Compute exact y of snippet header (snippet_body_origin_y - pad_y - ring_pad - snippet_gap - snippet_hdr_h/2)
+                        let clear_y = handle
+                            .update(cx, |v, _, _| v.snippet_body_origin_y - 28.0)
+                            .unwrap();
+                        click_left(cx, win, 392.0, clear_y);
+                    }
+                    assert!(
+                        handle.update(cx, |v, _, _| v.snippet.is_empty()).unwrap(),
+                        "btn-clear-snippet click must clear snippet text"
+                    );
+                    draw_win(cx, win);
+
+                    // 5. Shift+Arrows selection & double-click word select
+                    click_left(cx, win, sx, sy);
+                    type_str(cx, win, "hello world");
+                    draw_win(cx, win);
+                    // Shift+Left x 5 selects "world"
+                    for _ in 0..5 {
+                        dispatch_ev(cx, win, shift_key("left"));
+                    }
+                    assert_eq!(
+                        handle.update(cx, |v, _, _| v.snippet.selected_text()).unwrap().as_deref(),
+                        Some("world")
+                    );
+                    // Escape clears selection first while keeping focus; second Escape blurs focus!
+                    dispatch_ev(cx, win, key_down("escape"));
+                    let (has_sel1, foc1) = handle
+                        .update(cx, |v, _, _| (v.snippet.has_selection(), v.snippet_focused))
+                        .unwrap();
+                    assert!(!has_sel1 && foc1, "first Escape must clear selection while keeping focus");
+                    dispatch_ev(cx, win, key_down("escape"));
+                    assert!(
+                        !handle.update(cx, |v, _, _| v.snippet_focused).unwrap(),
+                        "second Escape must blur snippet_focused"
+                    );
+
+                    // Double-click word select on first word ("hello")
+                    draw_win(cx, win);
+                    let (rx, ry) = handle
+                        .update(cx, |v, _, _| {
+                            (v.snippet_text_origin_x + 12.0, v.snippet_body_origin_y + 8.0)
+                        })
+                        .unwrap();
+                    dispatch_ev(cx, win, mouse_down_clicks(MouseButton::Left, rx, ry, 2));
+                    dispatch_ev(cx, win, mouse_up(MouseButton::Left, rx, ry));
+                    assert_eq!(
+                        handle.update(cx, |v, _, _| v.snippet.selected_text()).unwrap().as_deref(),
+                        Some("hello"),
+                        "double-click on 'hello' must select the word"
+                    );
+
+                    // 6. RMB context menu on snippet: Cut -> Paste -> Copy -> Clear
+                    draw_win(cx, win);
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Right, rx + 20.0, ry + 10.0));
+                    draw_win(cx, win);
+                    assert!(handle.update(cx, |v, _, _| v.context_menu.is_some()).unwrap());
+                    let cm_y = handle
+                        .update(cx, |v, _, _| {
+                            let cm = v.context_menu.as_ref().unwrap();
+                            // Context menu clamps to viewport height (620 - est_h - 8)
+                            let est_h = 5.0 * 22.0 + 7.0 + 10.0;
+                            (cm.x.clamp(8.0, 960.0 - 195.0 - 8.0), cm.y.clamp(8.0, 620.0 - est_h - 8.0))
+                        })
+                        .unwrap();
+                    // Item 0: Cut ("hello" -> buffer becomes " world")
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, cm_y.0 + 40.0, cm_y.1 + 16.0));
+                    assert_eq!(handle.update(cx, |v, _, _| v.snippet.text()).unwrap(), " world");
+                    draw_win(cx, win);
+
+                    // RMB -> Paste (Item 2: "hello" inserted back at 0 -> "hello world")
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Right, rx + 20.0, ry + 10.0));
+                    draw_win(cx, win);
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, cm_y.0 + 40.0, cm_y.1 + 60.0));
+                    assert_eq!(handle.update(cx, |v, _, _| v.snippet.text()).unwrap(), "hello world");
+                    draw_win(cx, win);
+
+                    // RMB -> Copy (Item 1: copies full snippet to clipboard)
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Right, rx + 20.0, ry + 10.0));
+                    draw_win(cx, win);
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, cm_y.0 + 40.0, cm_y.1 + 38.0));
+                    let clip_rmb =
+                        cx.update(|cx| cx.read_from_clipboard().and_then(|i| i.text()));
+                    assert_eq!(clip_rmb.as_deref(), Some("hello world"));
+                    draw_win(cx, win);
+
+                    // RMB -> Clear (Item 5 after separator)
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Right, rx + 20.0, ry + 10.0));
+                    draw_win(cx, win);
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, cm_y.0 + 40.0, cm_y.1 + 111.0));
+                    assert!(
+                        handle.update(cx, |v, _, _| v.snippet.is_empty()).unwrap(),
+                        "RMB Clear must empty the snippet buffer"
+                    );
+                    draw_win(cx, win);
+
+                    // Outside click blurs snippet focus
+                    click_left(cx, win, sx, sy);
+                    assert!(handle.update(cx, |v, _, _| v.snippet_focused).unwrap());
+                    click_left(cx, win, 700.0, menu_h + 300.0);
+                    assert!(!handle.update(cx, |v, _, _| v.snippet_focused).unwrap());
+
+                    passed_win.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            assert!(passed.get(), "headless snippet editor full interaction test must finish");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn headless_receive_mode_persistence_and_external_settings_reload() {
+            let tmp = make_temp_dir("recv_mode_reload");
+            let dl = tmp.join("dl");
+            std::fs::create_dir_all(&dl).unwrap();
+            DropSettings {
+                alias: "RenkuDropBox".into(),
+                receive_mode: ReceiveMode::AskFirst,
+                pin: None,
+                download_dir: dl.clone(),
+                port: 53317,
+            }
+            .save_to_dir(&tmp)
+            .unwrap();
+
+            let platform = RenkuPlatform::new_headless_software(250);
+            let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let passed_app = passed.clone();
+            let cfg_dir = tmp.clone();
+            let cfg_dir_ext = tmp.clone();
+            let dl_ext = dl.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let bounds = Bounds::centered(None, size(px(960.0), px(620.0)), cx);
+                let launch = DropLaunchConfig {
+                    settings_dir: cfg_dir,
+                    download_dir_override: Some(dl),
+                    port_override: Some(0),
+                    use_https: true,
+                    allow_bg_handoff: false,
+                    initial_tab: DropTab::Receive,
+                    initial_files: Vec::new(),
+                };
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let theme = HaikuTheme::light();
+                        let catalog = Catalog::load(Some("en"));
+                        cx.new(|cx| DropView::new(theme, catalog, launch, window, cx))
+                    },
+                );
+                let passed_win = passed_app.clone();
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: gpui::AnyWindowHandle = handle.into();
+                    let menu_h = handle
+                        .update(cx, |v, _, _| renku_menu_bar_height(&v.theme))
+                        .unwrap();
+                    let top_y = menu_h + 25.0;
+                    draw_win(cx, win);
+
+                    // 1. Click pill-receive-mode 3 times: AskFirst -> QuickSave -> Off -> AskFirst
+                    // Locate pill-receive-mode immediately left of pill-device-name.
+                    let pill_x = 710.0;
+                    let mut hit_x = pill_x;
+                    for probe_x in [710.0, 690.0, 730.0, 670.0, 750.0] {
+                        click_left(cx, win, probe_x, top_y);
+                        if handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap()
+                            == ReceiveMode::QuickSave
+                        {
+                            hit_x = probe_x;
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap(),
+                        ReceiveMode::QuickSave
+                    );
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_ext).receive_mode,
+                        ReceiveMode::QuickSave
+                    );
+                    draw_win(cx, win);
+
+                    click_left(cx, win, hit_x, top_y);
+                    assert_eq!(
+                        handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap(),
+                        ReceiveMode::Off
+                    );
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_ext).receive_mode,
+                        ReceiveMode::Off
+                    );
+                    draw_win(cx, win);
+
+                    // Off pill is narrower, click slightly right near its right edge
+                    for probe_x in [hit_x + 15.0, hit_x + 25.0, hit_x + 5.0, hit_x] {
+                        click_left(cx, win, probe_x, top_y);
+                        if handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap()
+                            == ReceiveMode::AskFirst
+                        {
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap(),
+                        ReceiveMode::AskFirst
+                    );
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_ext).receive_mode,
+                        ReceiveMode::AskFirst
+                    );
+                    draw_win(cx, win);
+
+                    // 2. Receive tab segmented buttons: rm-quick, rm-off, rm-ask
+                    // Scan Receive Mode row Y in Receive card (right side x = 570..750)
+                    let mut mode_row_y = 0.0;
+                    for y_try in (240..360).step_by(8) {
+                        click_left(cx, win, 730.0, y_try as f32);
+                        if handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap()
+                            == ReceiveMode::Off
+                        {
+                            mode_row_y = y_try as f32;
+                            break;
+                        }
+                    }
+                    assert!(mode_row_y > 0.0, "rm-off button click must switch receive_mode to Off");
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_ext).receive_mode,
+                        ReceiveMode::Off
+                    );
+                    draw_win(cx, win);
+
+                    // rm-quick is to the left of rm-off
+                    let mut hit_quick = false;
+                    for x_try in [665.0, 650.0, 680.0, 635.0] {
+                        click_left(cx, win, x_try, mode_row_y);
+                        if handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap()
+                            == ReceiveMode::QuickSave
+                        {
+                            hit_quick = true;
+                            break;
+                        }
+                    }
+                    assert!(hit_quick, "rm-quick click must switch receive_mode to QuickSave");
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_ext).receive_mode,
+                        ReceiveMode::QuickSave
+                    );
+                    draw_win(cx, win);
+
+                    // rm-ask is to the left of rm-quick
+                    let mut hit_ask = false;
+                    for x_try in [585.0, 570.0, 600.0, 555.0] {
+                        click_left(cx, win, x_try, mode_row_y);
+                        if handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap()
+                            == ReceiveMode::AskFirst
+                        {
+                            hit_ask = true;
+                            break;
+                        }
+                    }
+                    assert!(hit_ask, "rm-ask click must switch receive_mode to AskFirst");
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_ext).receive_mode,
+                        ReceiveMode::AskFirst
+                    );
+                    draw_win(cx, win);
+
+                    // 3. View menu Receive Mode items (Ask First / Quick Save / Off)
+                    click_left(cx, win, 90.0, menu_h * 0.5);
+                    draw_win(cx, win);
+                    // Item 5: Quick Save
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, 105.0, menu_h + 111.0));
+                    assert_eq!(
+                        handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap(),
+                        ReceiveMode::QuickSave
+                    );
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_ext).receive_mode,
+                        ReceiveMode::QuickSave
+                    );
+                    draw_win(cx, win);
+
+                    click_left(cx, win, 90.0, menu_h * 0.5);
+                    draw_win(cx, win);
+                    // Item 6: Off
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, 105.0, menu_h + 133.0));
+                    assert_eq!(
+                        handle.update(cx, |v, _, _| v.settings.receive_mode).unwrap(),
+                        ReceiveMode::Off
+                    );
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_ext).receive_mode,
+                        ReceiveMode::Off
+                    );
+                    draw_win(cx, win);
+
+                    // 4. Simulate Control Center renku-drop-widget writing external settings.json
+                    DropSettings {
+                        alias: "WidgetUpdated".into(),
+                        receive_mode: ReceiveMode::AskFirst,
+                        pin: Some("1357".into()),
+                        download_dir: dl_ext,
+                        port: 53317,
+                    }
+                    .save_to_dir(&cfg_dir_ext)
+                    .unwrap();
+                    let reloaded = handle
+                        .update(cx, |v, _, cx| {
+                            v.poll_events(cx);
+                            (
+                                v.settings.receive_mode,
+                                v.settings.alias.clone(),
+                                v.settings.pin.clone(),
+                            )
+                        })
+                        .unwrap();
+                    assert_eq!(reloaded.0, ReceiveMode::AskFirst);
+                    assert_eq!(reloaded.1, "WidgetUpdated");
+                    assert_eq!(reloaded.2.as_deref(), Some("1357"));
+
+                    passed_win.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            assert!(passed.get(), "headless receive mode & live reload test must finish");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn headless_all_five_modals_end_to_end() {
+            let tmp = make_temp_dir("five_modals");
+            let dl = tmp.join("dl");
+            let pin_dl = tmp.join("pin_dl");
+            std::fs::create_dir_all(&dl).unwrap();
+            std::fs::create_dir_all(&pin_dl).unwrap();
+
+            // Live PIN-protected HTTPS peer server for ConnectIp (HTTPS) + EnterPin 401 -> retry flow
+            let pin_peer_id = TlsIdentity::generate_ephemeral().unwrap();
+            let (pin_ev_tx, _pin_ev_rx) = mpsc::sync_channel(32);
+            let mut pin_srv = start_drop_server(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                pin_peer_id,
+                DropSettings {
+                    alias: "PinPeer".into(),
+                    receive_mode: ReceiveMode::QuickSave,
+                    pin: Some("4242".into()),
+                    download_dir: pin_dl,
+                    port: 53317,
+                },
+                true,
+                pin_ev_tx,
+            )
+            .unwrap();
+            let pin_port = pin_srv.local_addr.port();
+
+            let platform = RenkuPlatform::new_headless_software(500);
+            let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let passed_app = passed.clone();
+            let cfg_dir = tmp.clone();
+            let cfg_dir_check = tmp.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let bounds = Bounds::centered(None, size(px(960.0), px(620.0)), cx);
+                let launch = DropLaunchConfig {
+                    settings_dir: cfg_dir,
+                    download_dir_override: Some(dl),
+                    port_override: Some(0),
+                    use_https: true,
+                    allow_bg_handoff: false,
+                    initial_tab: DropTab::Send,
+                    initial_files: Vec::new(),
+                };
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let theme = HaikuTheme::light();
+                        let catalog = Catalog::load(Some("en"));
+                        cx.new(|cx| DropView::new(theme, catalog, launch, window, cx))
+                    },
+                );
+                let passed_win = passed_app.clone();
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: gpui::AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+
+                    // 1. RenameDevice: empty error keeps modal open, then valid save persists
+                    let _ = handle.update(cx, |v, win, cx| {
+                        v.dispatch_cmd(DropCmd::RenameDevice, win, cx);
+                    });
+                    dispatch_ev(cx, win, alt_key("a"));
+                    dispatch_ev(cx, win, key_down("backspace"));
+                    dispatch_ev(cx, win, key_down("enter"));
+                    let has_rename_err = handle
+                        .update(cx, |v, _, _| {
+                            matches!(&v.dialog, Some(ActiveDialog::RenameDevice { error: Some(_), .. }))
+                        })
+                        .unwrap();
+                    assert!(has_rename_err, "empty RenameDevice must display validation error");
+
+                    type_str(cx, win, "Studio");
+                    dispatch_ev(cx, win, key_down("home"));
+                    type_str(cx, win, "Renku ");
+                    dispatch_ev(cx, win, key_down("enter"));
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_check).alias,
+                        "Renku Studio"
+                    );
+
+                    // 2. ConfigurePin: set PIN -> persisted, then clear PIN -> None persisted
+                    let _ = handle.update(cx, |v, win, cx| {
+                        v.dispatch_cmd(DropCmd::ConfigurePin, win, cx);
+                    });
+                    type_str(cx, win, "9988");
+                    dispatch_ev(cx, win, key_down("left"));
+                    dispatch_ev(cx, win, key_down("backspace")); // 998 -> wait: cursor after 3rd -> removes 3rd '8' -> "998"
+                    dispatch_ev(cx, win, key_down("end"));
+                    type_str(cx, win, "7"); // "9987"
+                    dispatch_ev(cx, win, key_down("enter"));
+                    assert_eq!(
+                        DropSettings::load_from_dir(&cfg_dir_check).pin.as_deref(),
+                        Some("9987")
+                    );
+
+                    let _ = handle.update(cx, |v, win, cx| {
+                        v.dispatch_cmd(DropCmd::ConfigurePin, win, cx);
+                    });
+                    dispatch_ev(cx, win, alt_key("a"));
+                    dispatch_ev(cx, win, key_down("backspace"));
+                    dispatch_ev(cx, win, key_down("enter"));
+                    assert_eq!(DropSettings::load_from_dir(&cfg_dir_check).pin, None);
+
+                    // 3. ConnectIp: invalid IP error, then live HTTPS loopback peer connect
+                    let _ = handle.update(cx, |v, win, cx| {
+                        v.dispatch_cmd(DropCmd::ConnectByIp, win, cx);
+                    });
+                    type_str(cx, win, "not-an-ip");
+                    dispatch_ev(cx, win, key_down("enter"));
+                    let has_ip_err = handle
+                        .update(cx, |v, _, _| {
+                            matches!(&v.dialog, Some(ActiveDialog::ConnectIp { error: Some(_), .. }))
+                        })
+                        .unwrap();
+                    assert!(has_ip_err, "invalid IP must set error and keep ConnectIp open");
+
+                    dispatch_ev(cx, win, alt_key("a"));
+                    type_str(cx, win, &format!("127.0.0.1:{pin_port}"));
+                    dispatch_ev(cx, win, key_down("enter"));
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        if handle.update(cx, |v, _, _| !v.probing_ip).unwrap() {
+                            break;
+                        }
+                    }
+                    assert!(handle
+                        .update(cx, |v, _, _| {
+                            v.dialog.is_none()
+                                && v.peers.iter().any(|p| p.alias == "PinPeer" && p.is_https())
+                        })
+                        .unwrap());
+
+                    // 4. EnterPin: send text to PIN-protected PinPeer -> 401 opens EnterPin -> type 4242 -> succeeds & records history
+                    let _ = handle.update(cx, |v, _, cx| {
+                        v.snippet.set_text("Secret hello via PIN");
+                        let peer = v.peers[0].clone();
+                        v.start_send_to_peer(peer, None, cx);
+                    });
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        let opened = handle
+                            .update(cx, |v, _, _| {
+                                !v.sending && matches!(v.dialog, Some(ActiveDialog::EnterPin { .. }))
+                            })
+                            .unwrap();
+                        if opened {
+                            break;
+                        }
+                    }
+                    assert!(
+                        handle
+                            .update(cx, |v, _, _| matches!(v.dialog, Some(ActiveDialog::EnterPin { .. })))
+                            .unwrap(),
+                        "401 from PIN-protected peer must open EnterPin modal"
+                    );
+                    type_str(cx, win, "424");
+                    dispatch_ev(cx, win, key_down("end"));
+                    type_str(cx, win, "2");
+                    dispatch_ev(cx, win, key_down("enter"));
+                    for _ in 0..40 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        if handle
+                            .update(cx, |v, _, _| !v.sending && !v.history.is_empty())
+                            .unwrap()
+                        {
+                            break;
+                        }
+                    }
+                    let hist = load_history(&cfg_dir_check);
+                    assert_eq!(hist.len(), 1, "PIN-authenticated send must persist history.json");
+                    assert_eq!(hist[0].peer_alias, "PinPeer");
+                    assert_eq!(hist[0].text_preview.as_deref(), Some("Secret hello via PIN"));
+
+                    // 5. IncomingOffer: Enter (Accept), Escape (Decline), button clicks, and unrelated Completed non-dismissal
+                    let (srv_tx, srv_rx) = mpsc::sync_channel::<ServerEvent>(16);
+                    let _ = handle.update(cx, |v, _, _| {
+                        v.server_rx = srv_rx;
+                    });
+
+                    let mk_offer = |id: &str| {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        let offer = IncomingOffer {
+                            offer_id: id.into(),
+                            sender_alias: "FriendMac".into(),
+                            sender_ip: "127.0.0.1".into(),
+                            sender_fingerprint: "d".repeat(64),
+                            files: vec![FileDto {
+                                id: "f1".into(),
+                                file_name: "doc.pdf".into(),
+                                size: 4096,
+                                file_type: "application/pdf".into(),
+                                sha256: None,
+                                preview: None,
+                            }],
+                            total_bytes: 4096,
+                            text_preview: None,
+                            reply_tx: tx,
+                        };
+                        (offer, rx)
+                    };
+
+                    // 5a. Enter accepts
+                    let (o1, r1) = mk_offer("offer-enter");
+                    srv_tx.send(ServerEvent::IncomingOffer(o1)).unwrap();
+                    let _ = handle.update(cx, |v, _, cx| v.poll_events(cx));
+                    draw_win(cx, win);
+                    dispatch_ev(cx, win, key_down("enter"));
+                    assert_eq!(r1.recv_timeout(Duration::from_secs(1)).unwrap(), OfferDecision::Accept);
+                    assert!(handle.update(cx, |v, _, _| v.dialog.is_none()).unwrap());
+
+                    // 5b. Escape declines
+                    let (o2, r2) = mk_offer("offer-esc");
+                    srv_tx.send(ServerEvent::IncomingOffer(o2)).unwrap();
+                    let _ = handle.update(cx, |v, _, cx| v.poll_events(cx));
+                    draw_win(cx, win);
+                    dispatch_ev(cx, win, key_down("escape"));
+                    assert_eq!(r2.recv_timeout(Duration::from_secs(1)).unwrap(), OfferDecision::Decline);
+                    assert!(handle.update(cx, |v, _, _| v.dialog.is_none()).unwrap());
+
+                    // 5c. Accept button click on modal + unrelated Completed event must NOT dismiss open offer
+                    let (o3, r3) = mk_offer("offer-btn-accept");
+                    srv_tx.send(ServerEvent::IncomingOffer(o3)).unwrap();
+                    let _ = handle.update(cx, |v, _, cx| v.poll_events(cx));
+                    // Unrelated previous transfer completion from another peer must NOT close offer-btn-accept
+                    srv_tx
+                        .send(ServerEvent::Completed(TransferHistoryEntry {
+                            id: "older-session-99".into(),
+                            direction: TransferDirection::Received,
+                            outcome: TransferOutcome::Completed,
+                            peer_alias: "OtherDevice".into(),
+                            peer_ip: "10.0.0.9".into(),
+                            summary: "prev.txt".into(),
+                            file_count: 1,
+                            total_bytes: 12,
+                            saved_paths: Vec::new(),
+                            text_preview: None,
+                            timestamp_epoch: now_epoch_secs(),
+                        }))
+                        .unwrap();
+                    let _ = handle.update(cx, |v, _, cx| v.poll_events(cx));
+                    assert!(
+                        handle
+                            .update(cx, |v, _, _| matches!(v.dialog, Some(ActiveDialog::IncomingOffer { .. })))
+                            .unwrap(),
+                        "unrelated Completed transfer must not dismiss active IncomingOffer"
+                    );
+                    draw_win(cx, win);
+                    // Click Accept (rightmost primary button in centered ~420px dialog footer)
+                    let mut accepted = false;
+                    for y_try in (340..420).step_by(6) {
+                        for x_try in [635.0, 650.0, 620.0] {
+                            dispatch_ev(cx, win, mouse_down(MouseButton::Left, x_try, y_try as f32));
+                            if handle.update(cx, |v, _, _| v.dialog.is_none()).unwrap() {
+                                accepted = true;
+                                break;
+                            }
+                        }
+                        if accepted {
+                            break;
+                        }
+                    }
+                    assert!(accepted, "clicking Accept button on IncomingOffer modal must dismiss it");
+                    assert_eq!(r3.recv_timeout(Duration::from_secs(1)).unwrap(), OfferDecision::Accept);
+
+                    // 5d. Decline button click on modal
+                    let (o4, r4) = mk_offer("offer-btn-decline");
+                    srv_tx.send(ServerEvent::IncomingOffer(o4)).unwrap();
+                    let _ = handle.update(cx, |v, _, cx| v.poll_events(cx));
+                    draw_win(cx, win);
+                    let mut declined = false;
+                    for y_try in (340..420).step_by(6) {
+                        for x_try in [560.0, 545.0, 575.0] {
+                            dispatch_ev(cx, win, mouse_down(MouseButton::Left, x_try, y_try as f32));
+                            if handle.update(cx, |v, _, _| v.dialog.is_none()).unwrap() {
+                                declined = true;
+                                break;
+                            }
+                        }
+                        if declined {
+                            break;
+                        }
+                    }
+                    assert!(declined, "clicking Decline button on IncomingOffer modal must dismiss it");
+                    assert_eq!(r4.recv_timeout(Duration::from_secs(1)).unwrap(), OfferDecision::Decline);
+
+                    passed_win.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            pin_srv.stop();
+            assert!(passed.get(), "headless all 5 modals test must finish");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn headless_queue_history_and_loopback_send_progress_cancel_and_complete() {
+            let tmp = make_temp_dir("queue_hist_send");
+            let dl = tmp.join("dl");
+            let recv_dl = tmp.join("recv_dl");
+            let src_dir = tmp.join("src");
+            std::fs::create_dir_all(&dl).unwrap();
+            std::fs::create_dir_all(&recv_dl).unwrap();
+            std::fs::create_dir_all(&src_dir).unwrap();
+
+            let f1 = src_dir.join("alpha.txt");
+            let f2 = src_dir.join("beta.txt");
+            let f3 = src_dir.join("gamma.txt");
+            std::fs::write(&f1, b"alpha payload bytes").unwrap();
+            std::fs::write(&f2, b"beta payload bytes").unwrap();
+            std::fs::write(&f3, b"gamma payload bytes").unwrap();
+
+            // Live HTTPS receiver server for loopback file + text transfer
+            let recv_id = TlsIdentity::generate_ephemeral().unwrap();
+            let recv_fp = recv_id.fingerprint.clone();
+            let (recv_ev_tx, _recv_ev_rx) = mpsc::sync_channel(64);
+            let mut recv_srv = start_drop_server(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                recv_id,
+                DropSettings {
+                    alias: "RecvTarget".into(),
+                    receive_mode: ReceiveMode::QuickSave,
+                    pin: None,
+                    download_dir: recv_dl.clone(),
+                    port: 53317,
+                },
+                true,
+                recv_ev_tx,
+            )
+            .unwrap();
+            let recv_port = recv_srv.local_addr.port();
+
+            // Slow mock plain-HTTP peer for deterministic mid-transfer progress banner & cancel button:
+            // File 1 completes immediately (emitting TransferProgress), File 2 pauses briefly while
+            // the UI renders the progress banner and clicks btn-cancel-transfer, then File 3 aborts
+            // cleanly with SendError::Canceled.
+            let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let slow_port = slow_listener.local_addr().unwrap().port();
+            let slow_stop = Arc::new(AtomicBool::new(false));
+            let slow_stop_t = Arc::clone(&slow_stop);
+            let slow_upload_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let slow_upload_count_t = Arc::clone(&slow_upload_count);
+            let slow_thread = std::thread::spawn(move || {
+                let _ = slow_listener.set_nonblocking(true);
+                while !slow_stop_t.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = slow_listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut hdr_buf = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !hdr_buf.ends_with(b"\r\n\r\n") && hdr_buf.len() < 8192 {
+                        match stream.read(&mut b) {
+                            Ok(1) => hdr_buf.push(b[0]),
+                            _ => break,
+                        }
+                    }
+                    let req_head = String::from_utf8_lossy(&hdr_buf).to_string();
+                    let cl = req_head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; cl];
+                    if cl > 0 {
+                        let _ = stream.read_exact(&mut body);
+                    }
+                    if req_head.starts_with("POST /api/localsend/v2/prepare-upload") {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(&body).unwrap_or_default();
+                        let mut tok_map = serde_json::Map::new();
+                        if let Some(files) = v.get("files").and_then(|f| f.as_object()) {
+                            for k in files.keys() {
+                                tok_map.insert(k.clone(), serde_json::Value::String("tok1".into()));
+                            }
+                        }
+                        let resp_body = serde_json::json!({
+                            "sessionId": "slow-sess-1",
+                            "files": tok_map,
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    } else if req_head.starts_with("POST /api/localsend/v2/upload") {
+                        let n = slow_upload_count_t.fetch_add(1, Ordering::SeqCst);
+                        if n == 1 {
+                            std::thread::sleep(Duration::from_millis(450));
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            });
+
+            let platform = RenkuPlatform::new_headless_software(600);
+            let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let passed_app = passed.clone();
+            let cfg_dir = tmp.clone();
+            let cfg_dir_check = tmp.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let bounds = Bounds::centered(None, size(px(960.0), px(620.0)), cx);
+                let launch = DropLaunchConfig {
+                    settings_dir: cfg_dir,
+                    download_dir_override: Some(dl),
+                    port_override: Some(0),
+                    use_https: true,
+                    allow_bg_handoff: false,
+                    initial_tab: DropTab::Send,
+                    initial_files: vec![f1.clone(), f2.clone()],
+                };
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let theme = HaikuTheme::light();
+                        let catalog = Catalog::load(Some("en"));
+                        cx.new(|cx| DropView::new(theme, catalog, launch, window, cx))
+                    },
+                );
+                let passed_win = passed_app.clone();
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: gpui::AnyWindowHandle = handle.into();
+                    let menu_h = handle
+                        .update(cx, |v, _, _| renku_menu_bar_height(&v.theme))
+                        .unwrap();
+                    draw_win(cx, win);
+
+                    // 1. Queue removal: click q-rm-0 removes first item
+                    assert_eq!(handle.update(cx, |v, _, _| v.queue.len()).unwrap(), 2);
+                    click_left(cx, win, 382.0, menu_h + 180.0);
+                    assert_eq!(
+                        handle.update(cx, |v, _, _| v.queue.len()).unwrap(),
+                        1,
+                        "clicking q-rm-0 must remove first queued file"
+                    );
+                    draw_win(cx, win);
+
+                    // RMB on remaining q-item-0 -> Remove from Queue
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Right, 180.0, menu_h + 180.0));
+                    draw_win(cx, win);
+                    let cm_q = handle
+                        .update(cx, |v, _, _| {
+                            let cm = v.context_menu.as_ref().unwrap();
+                            (cm.x, cm.y)
+                        })
+                        .unwrap();
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, cm_q.0 + 40.0, cm_q.1 + 16.0));
+                    assert!(
+                        handle.update(cx, |v, _, _| v.queue.is_empty()).unwrap(),
+                        "RMB Remove from Queue must remove the item"
+                    );
+                    draw_win(cx, win);
+
+                    // Re-populate queue and click btn-clear-queue
+                    let _ = handle.update(cx, |v, _, _| {
+                        v.queue = collect_files_from_path(&f1).unwrap();
+                    });
+                    draw_win(cx, win);
+                    click_left(cx, win, 392.0, menu_h + 82.0);
+                    assert!(
+                        handle.update(cx, |v, _, _| v.queue.is_empty()).unwrap(),
+                        "btn-clear-queue must empty queue"
+                    );
+                    draw_win(cx, win);
+
+                    // 2. Loopback live file send via peer-send-0 -> clears queue & persists history.json
+                    let _ = handle.update(cx, |v, _, _| {
+                        v.queue = collect_files_from_path(&f1).unwrap();
+                        v.peers = vec![make_test_peer(
+                            "RecvTarget",
+                            "127.0.0.1",
+                            recv_port,
+                            &recv_fp,
+                            "https",
+                        )];
+                    });
+                    draw_win(cx, win);
+                    click_left(cx, win, 892.0, menu_h + 154.0);
+                    for _ in 0..60 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        if handle
+                            .update(cx, |v, _, _| !v.sending && v.queue.is_empty())
+                            .unwrap()
+                        {
+                            break;
+                        }
+                    }
+                    assert!(
+                        handle.update(cx, |v, _, _| v.queue.is_empty()).unwrap(),
+                        "completed file send via peer-send-0 must clear queue"
+                    );
+                    assert_eq!(
+                        std::fs::read(recv_dl.join("alpha.txt")).unwrap(),
+                        b"alpha payload bytes"
+                    );
+                    assert_eq!(load_history(&cfg_dir_check).len(), 1);
+
+                    // 3. Loopback live text send via peer-send-0 -> clears snippet & persists history.json
+                    let _ = handle.update(cx, |v, _, _| {
+                        v.snippet.set_text("Loopback snippet text!");
+                    });
+                    draw_win(cx, win);
+                    click_left(cx, win, 892.0, menu_h + 154.0);
+                    for _ in 0..60 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        if handle
+                            .update(cx, |v, _, _| !v.sending && v.snippet.is_empty())
+                            .unwrap()
+                        {
+                            break;
+                        }
+                    }
+                    assert!(
+                        handle.update(cx, |v, _, _| v.snippet.is_empty()).unwrap(),
+                        "completed text send via peer-send-0 must clear snippet"
+                    );
+                    assert_eq!(load_history(&cfg_dir_check).len(), 2);
+
+                    // 4. Progress banner + mid-transfer cancel via btn-cancel-transfer
+                    let _ = handle.update(cx, |v, _, _| {
+                        let mut q = collect_files_from_path(&f1).unwrap();
+                        q.extend(collect_files_from_path(&f2).unwrap());
+                        q.extend(collect_files_from_path(&f3).unwrap());
+                        v.queue = q;
+                        v.peers = vec![make_test_peer(
+                            "SlowPeer",
+                            "127.0.0.1",
+                            slow_port,
+                            &"e".repeat(64),
+                            "http",
+                        )];
+                    });
+                    draw_win(cx, win);
+                    click_left(cx, win, 892.0, menu_h + 154.0);
+                    for _ in 0..80 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        let prog_ready = handle
+                            .update(cx, |v, _, cx| {
+                                v.poll_events(cx);
+                                v.sending && v.active_progress.is_some()
+                            })
+                            .unwrap();
+                        if prog_ready {
+                            break;
+                        }
+                    }
+                    assert!(
+                        handle
+                            .update(cx, |v, _, _| v.sending && v.active_progress.is_some())
+                            .unwrap(),
+                        "slow upload must display active progress banner"
+                    );
+                    draw_win(cx, win);
+                    // Click btn-cancel-transfer on right side of progress banner (y = 620 - 28 - 23 = 569)
+                    click_left(cx, win, 916.0, 569.0);
+                    assert!(
+                        handle
+                            .update(cx, |v, _, _| v.cancel_send.load(Ordering::SeqCst))
+                            .unwrap(),
+                        "clicking btn-cancel-transfer must set cancel_send flag"
+                    );
+                    for _ in 0..60 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        if handle.update(cx, |v, _, _| !v.sending).unwrap() {
+                            break;
+                        }
+                    }
+                    assert!(
+                        handle
+                            .update(cx, |v, _, _| !v.sending && !v.queue.is_empty())
+                            .unwrap(),
+                        "canceled send must finish cleanly without wiping queue"
+                    );
+
+                    // 5. History tab: Copy Text button + RMB Copy Text + RMB Clear History
+                    dispatch_ev(cx, win, alt_key("3"));
+                    draw_win(cx, win);
+                    assert_eq!(handle.update(cx, |v, _, _| v.tab).unwrap(), DropTab::History);
+                    // Row 0 is the most recent transfer ("Loopback snippet text!"), has hist-copy-0 on right edge
+                    click_left(cx, win, 898.0, menu_h + 98.0);
+                    let clip_hist =
+                        cx.update(|cx| cx.read_from_clipboard().and_then(|i| i.text()));
+                    assert_eq!(
+                        clip_hist.as_deref(),
+                        Some("Loopback snippet text!"),
+                        "clicking hist-copy-0 must copy snippet text to clipboard"
+                    );
+
+                    // Clear clipboard, then use RMB on hist-row-0 -> Copy Text (Item 0)
+                    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("reset".into())));
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Right, 260.0, menu_h + 98.0));
+                    draw_win(cx, win);
+                    let cm_h = handle
+                        .update(cx, |v, _, _| {
+                            let cm = v.context_menu.as_ref().unwrap();
+                            (cm.x, cm.y)
+                        })
+                        .unwrap();
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, cm_h.0 + 40.0, cm_h.1 + 16.0));
+                    let clip_rmb_h =
+                        cx.update(|cx| cx.read_from_clipboard().and_then(|i| i.text()));
+                    assert_eq!(clip_rmb_h.as_deref(), Some("Loopback snippet text!"));
+                    draw_win(cx, win);
+
+                    // RMB on hist-row-0 -> Clear History (Item 2 after separator: Copy Text [22] + Sep [7] + Clear History [22])
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Right, 260.0, menu_h + 98.0));
+                    draw_win(cx, win);
+                    dispatch_ev(cx, win, mouse_down(MouseButton::Left, cm_h.0 + 40.0, cm_h.1 + 45.0));
+                    assert!(
+                        handle.update(cx, |v, _, _| v.history.is_empty()).unwrap(),
+                        "RMB Clear History must empty history"
+                    );
+                    assert!(load_history(&cfg_dir_check).is_empty());
+
+                    passed_win.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            slow_stop.store(true, Ordering::SeqCst);
+            let _ = slow_thread.join();
+            recv_srv.stop();
+            assert!(
+                passed.get(),
+                "headless queue, history & loopback send test must finish"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

@@ -1110,7 +1110,7 @@ fn serve_http_request<S: Read + Write>(
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                 let offer_id = random_hex(8).unwrap_or_else(|_| "offer".into());
                 let offer = IncomingOffer {
-                    offer_id,
+                    offer_id: offer_id.clone(),
                     sender_alias: sender_alias.clone(),
                     sender_ip: sender_ip.clone(),
                     sender_fingerprint: sender_fp.clone(),
@@ -1133,7 +1133,7 @@ fn serve_http_request<S: Read + Write>(
                     .unwrap_or(OfferDecision::Decline);
                 if decision != OfferDecision::Accept {
                     let _ = event_tx.send(ServerEvent::Completed(TransferHistoryEntry {
-                        id: random_hex(8).unwrap_or_else(|_| "declined".into()),
+                        id: offer_id,
                         direction: TransferDirection::Received,
                         outcome: TransferOutcome::Declined,
                         peer_alias: sender_alias,

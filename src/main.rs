@@ -48,38 +48,59 @@ fn sender_info_for_cli(ident: &TlsIdentity, use_https: bool) -> LocalSendInfoDto
     }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut force_dark: Option<bool> = None;
-    let mut background_mode = false;
-    let mut locale_override: Option<String> = None;
-    let mut settings_dir: Option<PathBuf> = None;
-    let mut download_dir_override: Option<PathBuf> = None;
-    let mut port_override: Option<u16> = None;
-    let mut use_https = true;
-    let mut initial_tab = DropTab::Send;
-    let mut probe_target: Option<String> = None;
-    let mut send_file_target: Option<String> = None;
-    let mut send_text_target: Option<(String, String)> = None;
-    let mut pin_arg: Option<String> = None;
-    let mut initial_files: Vec<PathBuf> = Vec::new();
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedCli {
+    show_help: bool,
+    force_dark: Option<bool>,
+    background_mode: bool,
+    locale_override: Option<String>,
+    settings_dir: Option<PathBuf>,
+    download_dir_override: Option<PathBuf>,
+    port_override: Option<u16>,
+    use_https: bool,
+    initial_tab: DropTab,
+    probe_target: Option<String>,
+    send_file_target: Option<String>,
+    send_text_target: Option<(String, String)>,
+    pin_arg: Option<String>,
+    initial_files: Vec<PathBuf>,
+}
+
+fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
+    let mut parsed = ParsedCli {
+        show_help: false,
+        force_dark: None,
+        background_mode: false,
+        locale_override: None,
+        settings_dir: None,
+        download_dir_override: None,
+        port_override: None,
+        use_https: true,
+        initial_tab: DropTab::Send,
+        probe_target: None,
+        send_file_target: None,
+        send_text_target: None,
+        pin_arg: None,
+        initial_files: Vec::new(),
+    };
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--dark" => force_dark = Some(true),
-            "--light" => force_dark = Some(false),
-            "--background" => background_mode = true,
-            "--plain-http" => use_https = false,
+            "--dark" => parsed.force_dark = Some(true),
+            "--light" => parsed.force_dark = Some(false),
+            "--background" => parsed.background_mode = true,
+            "--plain-http" => parsed.use_https = false,
             "--tab" => {
                 if let Some(v) = args.get(i + 1) {
-                    initial_tab = match v.as_str() {
+                    parsed.initial_tab = match v.as_str() {
                         "send" => DropTab::Send,
                         "receive" => DropTab::Receive,
                         "history" => DropTab::History,
                         other => {
-                            eprintln!("Unknown --tab value '{other}' (send|receive|history)");
-                            return ExitCode::FAILURE;
+                            return Err(format!(
+                                "Unknown --tab value '{other}' (send|receive|history)"
+                            ));
                         }
                     };
                     i += 1;
@@ -87,76 +108,112 @@ fn main() -> ExitCode {
             }
             "--probe" => {
                 if let Some(v) = args.get(i + 1) {
-                    probe_target = Some(v.clone());
+                    parsed.probe_target = Some(v.clone());
                     i += 1;
                 } else {
-                    eprintln!("--probe requires <ip[:port]>");
-                    return ExitCode::FAILURE;
+                    return Err("--probe requires <ip[:port]>".to_string());
                 }
             }
             "--send-file" => {
                 if let Some(v) = args.get(i + 1) {
-                    send_file_target = Some(v.clone());
+                    parsed.send_file_target = Some(v.clone());
                     i += 1;
                 } else {
-                    eprintln!("--send-file requires <ip[:port]>");
-                    return ExitCode::FAILURE;
+                    return Err("--send-file requires <ip[:port]>".to_string());
                 }
             }
             "--send-text" => {
                 if let (Some(target), Some(text)) = (args.get(i + 1), args.get(i + 2)) {
-                    send_text_target = Some((target.clone(), text.clone()));
+                    parsed.send_text_target = Some((target.clone(), text.clone()));
                     i += 2;
                 } else {
-                    eprintln!("--send-text requires <ip[:port]> <text>");
-                    return ExitCode::FAILURE;
+                    return Err("--send-text requires <ip[:port]> <text>".to_string());
                 }
             }
             "--pin" => {
                 if let Some(v) = args.get(i + 1) {
-                    pin_arg = Some(v.clone());
+                    parsed.pin_arg = Some(v.clone());
                     i += 1;
                 }
             }
             "--locale" => {
                 if let Some(v) = args.get(i + 1) {
-                    locale_override = Some(v.clone());
+                    parsed.locale_override = Some(v.clone());
                     i += 1;
                 }
             }
             "--settings-dir" => {
                 if let Some(v) = args.get(i + 1) {
-                    settings_dir = Some(PathBuf::from(v));
+                    parsed.settings_dir = Some(PathBuf::from(v));
                     i += 1;
                 }
             }
             "--download-dir" => {
                 if let Some(v) = args.get(i + 1) {
-                    download_dir_override = Some(PathBuf::from(v));
+                    parsed.download_dir_override = Some(PathBuf::from(v));
                     i += 1;
                 }
             }
             "--port" => {
-                if let Some(v) = args.get(i + 1)
-                    && let Ok(p) = v.parse::<u16>()
-                {
-                    port_override = Some(p);
-                    i += 1;
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--port requires a valid TCP port (1-65535)".to_string());
+                };
+                match v.parse::<u16>() {
+                    Ok(p) if p > 0 => {
+                        parsed.port_override = Some(p);
+                        i += 1;
+                    }
+                    _ => {
+                        return Err(format!("Invalid --port value '{v}' (expected 1-65535)"));
+                    }
                 }
             }
             "-h" | "--help" => {
-                println!(
-                    "Usage: renku-drop [--background] [--dark|--light] [--tab send|receive|history] [--locale CODE] [--port PORT] [--probe IP:PORT] [--send-file IP:PORT [--pin PIN] FILES...] [--send-text IP:PORT TEXT [--pin PIN]] [FILES...]"
-                );
-                return ExitCode::SUCCESS;
+                parsed.show_help = true;
+                return Ok(parsed);
             }
             other if !other.starts_with('-') => {
-                initial_files.push(PathBuf::from(other));
+                parsed.initial_files.push(PathBuf::from(other));
             }
             _ => {}
         }
         i += 1;
     }
+
+    Ok(parsed)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = match parse_cli_args(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[ERROR] {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if parsed.show_help {
+        println!(
+            "Usage: renku-drop [--background] [--dark|--light] [--tab send|receive|history] [--locale CODE] [--port PORT] [--probe IP:PORT] [--send-file IP:PORT [--pin PIN] FILES...] [--send-text IP:PORT TEXT [--pin PIN]] [FILES...]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let ParsedCli {
+        show_help: _,
+        force_dark,
+        background_mode,
+        locale_override,
+        settings_dir,
+        download_dir_override,
+        port_override,
+        use_https,
+        initial_tab,
+        probe_target,
+        send_file_target,
+        send_text_target,
+        pin_arg,
+        initial_files,
+    } = parsed;
 
     if let Some(target) = probe_target {
         let (host, port) = match parse_host_port(&target, LOCALSEND_DEFAULT_PORT) {
@@ -388,4 +445,39 @@ fn main() -> ExitCode {
     });
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod cli_unit_tests {
+    use super::*;
+
+    fn to_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_invalid_and_zero_ports_without_queuing_files() {
+        let err_abc = parse_cli_args(&to_args(&["--port", "abc"])).unwrap_err();
+        assert!(err_abc.to_lowercase().contains("port"));
+
+        let err_zero = parse_cli_args(&to_args(&["--port", "0"])).unwrap_err();
+        assert!(err_zero.to_lowercase().contains("port"));
+
+        let err_overflow = parse_cli_args(&to_args(&["--port", "65536"])).unwrap_err();
+        assert!(err_overflow.to_lowercase().contains("port"));
+
+        let err_missing = parse_cli_args(&to_args(&["--port"])).unwrap_err();
+        assert!(err_missing.to_lowercase().contains("port"));
+
+        let ok = parse_cli_args(&to_args(&[
+            "--plain-http",
+            "--port",
+            "53318",
+            "/tmp/sample.txt",
+        ]))
+        .unwrap();
+        assert_eq!(ok.port_override, Some(53318));
+        assert!(!ok.use_https);
+        assert_eq!(ok.initial_files, vec![PathBuf::from("/tmp/sample.txt")]);
+    }
 }
