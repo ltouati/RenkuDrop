@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 fn localized_mode_subtitle(mode: ReceiveMode, locale: &str) -> &'static str {
     match (locale, mode) {
         ("fr", ReceiveMode::AskFirst) => "Demander",
-        ("fr", ReceiveMode::QuickSave) => "Enreg. rapide",
+        ("fr", ReceiveMode::QuickSave) => "Réception auto",
         ("fr", ReceiveMode::Off) => "Désactivé",
         ("de", ReceiveMode::AskFirst) => "Nachfragen",
         ("de", ReceiveMode::QuickSave) => "Schnell speichern",
