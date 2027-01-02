@@ -915,14 +915,23 @@ pub const BG_WAKE_SOCKET: &str = "bg.sock";
 pub const UI_WAKE_SOCKET: &str = "ui.sock";
 const MAX_UNIX_SOCK_PATH_BYTES: usize = 100;
 
+#[cfg(unix)]
+pub type WakeSocketDevIno = (u64, u64);
+
+#[cfg(unix)]
+pub type BoundWakeSocket = (
+    std::os::unix::net::UnixDatagram,
+    PathBuf,
+    Option<WakeSocketDevIno>,
+);
+
 /// Bind a private (`0600`) local `AF_UNIX` datagram wakeup socket inside `settings_dir`.
+/// Returns `(socket, path, Some((dev, ino)))` so callers can guard teardown against
+/// unlinking or joining against a newer instance's replacement socket.
 /// Refuses symlinks, non-socket pre-existing files, and paths exceeding `sun_path` limits.
 #[cfg(unix)]
-pub fn bind_wake_socket(
-    settings_dir: &Path,
-    socket_name: &str,
-) -> Option<(std::os::unix::net::UnixDatagram, PathBuf)> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+pub fn bind_wake_socket(settings_dir: &Path, socket_name: &str) -> Option<BoundWakeSocket> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixDatagram;
 
     ensure_private_or_safe_dir(settings_dir, true).ok()?;
@@ -938,7 +947,22 @@ pub fn bind_wake_socket(
     }
     let sock = UnixDatagram::bind(&path).ok()?;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    Some((sock, path))
+    let dev_ino = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_socket())
+        .map(|m| (m.dev(), m.ino()));
+    Some((sock, path, dev_ino))
+}
+
+#[cfg(unix)]
+fn wake_socket_matches(path: &Path, expected_dev_ino: Option<(u64, u64)>) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Some(expected) = expected_dev_ino else {
+        return false;
+    };
+    std::fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == expected)
 }
 
 /// Send a non-blocking 1-byte wakeup datagram to a local control socket inside `settings_dir`.
@@ -963,13 +987,30 @@ pub fn ping_wake_socket(settings_dir: &Path, socket_name: &str) {
     }
 }
 
-/// Safely remove a wakeup socket file created by `bind_wake_socket`.
+/// Send a non-blocking 1-byte wakeup datagram only if `path` is still the exact
+/// socket `(dev, ino)` bound by this instance. Returns `true` only when the
+/// datagram was delivered to the matching inode.
 #[cfg(unix)]
-pub fn remove_wake_socket(path: &Path) {
-    use std::os::unix::fs::FileTypeExt;
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_socket()
+pub fn ping_wake_socket_if_matching(path: &Path, expected_dev_ino: Option<(u64, u64)>) -> bool {
+    use std::os::unix::net::UnixDatagram;
+
+    if path.as_os_str().len() >= MAX_UNIX_SOCK_PATH_BYTES
+        || !wake_socket_matches(path, expected_dev_ino)
     {
+        return false;
+    }
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return false;
+    };
+    let _ = sock.set_nonblocking(true);
+    sock.send_to(b"w", path).is_ok() && wake_socket_matches(path, expected_dev_ino)
+}
+
+/// Safely remove a wakeup socket file created by `bind_wake_socket`, refusing to
+/// unlink if a newer instance has already replaced it with a different `(dev, ino)`.
+#[cfg(unix)]
+pub fn remove_wake_socket(path: &Path, expected_dev_ino: Option<(u64, u64)>) {
+    if wake_socket_matches(path, expected_dev_ino) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -989,6 +1030,46 @@ mod tests {
             "reportfdp.exe"
         );
         assert_eq!(sanitize_received_filename("\x1b[31mnotes.md\x1b[0m"), "notes.md");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wake_socket_teardown_guards_against_replacing_newer_instance() {
+        let dir = std::env::temp_dir().join(format!(
+            "rdrop_ws_{}_{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (sock_old, path_old, dev_ino_old) =
+            bind_wake_socket(&dir, BG_WAKE_SOCKET).expect("bind old socket");
+        assert!(dev_ino_old.is_some());
+
+        // Newer instance replaces the socket file with a fresh inode
+        let (sock_new, path_new, dev_ino_new) =
+            bind_wake_socket(&dir, BG_WAKE_SOCKET).expect("bind new socket");
+        assert_eq!(path_old, path_new);
+        assert!(dev_ino_new.is_some());
+        assert_ne!(dev_ino_old, dev_ino_new);
+
+        // Old instance teardown must NOT ping or remove the newer instance's socket
+        assert!(!ping_wake_socket_if_matching(&path_old, dev_ino_old));
+        remove_wake_socket(&path_old, dev_ino_old);
+        assert!(path_new.exists(), "old instance must not unlink newer socket");
+
+        // Newer instance teardown matches its own inode, delivers ping, and unlinks cleanly
+        assert!(ping_wake_socket_if_matching(&path_new, dev_ino_new));
+        let mut buf = [0u8; 4];
+        assert_eq!(sock_new.recv(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'w');
+        remove_wake_socket(&path_new, dev_ino_new);
+        assert!(!path_new.exists());
+
+        drop(sock_old);
+        drop(sock_new);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

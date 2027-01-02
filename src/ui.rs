@@ -30,8 +30,9 @@ use renku_drop_core::model::{
     TransferDirection, TransferHistoryEntry, TransferOutcome, UI_WAKE_SOCKET, bind_wake_socket,
     collect_files_from_path, default_download_dir, format_bytes, format_epoch_short, format_speed,
     is_regular_file_nofollow, is_unsafe_display_char, load_history, now_epoch_secs,
-    ping_wake_socket, remove_wake_socket, safe_ui_scale, sanitize_alias, sanitize_display_text,
-    sanitize_multiline_text, sanitize_pin, sanitize_received_filename, save_history,
+    ping_wake_socket_if_matching, remove_wake_socket, safe_ui_scale, sanitize_alias,
+    sanitize_display_text, sanitize_multiline_text, sanitize_pin, sanitize_received_filename,
+    save_history,
 };
 use renku_drop_core::protocol::{
     DropServerHandle, IncomingOffer, OfferDecision, PeerTimeouts, RegisterError, SendError,
@@ -409,7 +410,8 @@ pub struct DropView {
     send_progress_rx: mpsc::Receiver<TransferProgress>,
     send_progress_tx: Option<mpsc::Sender<TransferProgress>>,
     wake_signal: WakeSignal,
-    ui_wake_sock_path: Option<PathBuf>,
+    ui_wake_sock: Option<(PathBuf, Option<(u64, u64)>)>,
+    ui_wake_thread: Option<std::thread::JoinHandle<()>>,
     tab: DropTab,
     menu_bar: MenuBarState,
     context_menu: Option<ContextMenuState>,
@@ -468,9 +470,14 @@ impl DropView {
         self.offer_timeout_task = None;
         self.peer_expiry_task = None;
         self.send_progress_tx = None;
-        if let Some(path) = self.ui_wake_sock_path.take() {
-            ping_wake_socket(&self.settings_dir, UI_WAKE_SOCKET);
-            remove_wake_socket(&path);
+        if let Some((path, dev_ino)) = self.ui_wake_sock.take() {
+            let pinged_own_sock = ping_wake_socket_if_matching(&path, dev_ino);
+            if let Some(handle) = self.ui_wake_thread.take()
+                && pinged_own_sock
+            {
+                let _ = handle.join();
+            }
+            remove_wake_socket(&path, dev_ino);
         }
         if let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take() {
             let _ = offer.reply_tx.send(OfferDecision::Decline);
@@ -650,11 +657,12 @@ impl DropView {
                 }
             });
 
-        let ui_wake_sock_path =
-            if let Some((sock, path)) = bind_wake_socket(&cfg.settings_dir, UI_WAKE_SOCKET) {
+        let (ui_wake_sock, ui_wake_thread) =
+            if let Some((sock, path, dev_ino)) = bind_wake_socket(&cfg.settings_dir, UI_WAKE_SOCKET)
+            {
                 let wake_ctl = wake_signal.clone();
                 let shut_ctl = Arc::clone(&shutdown);
-                let _ = std::thread::Builder::new()
+                let h = std::thread::Builder::new()
                     .name("renku-drop-ui-ctl-wake".to_string())
                     .spawn(move || {
                         let mut buf = [0u8; 8];
@@ -666,13 +674,15 @@ impl DropView {
                                     }
                                     wake_ctl.notify();
                                 }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                                 Err(_) => break,
                             }
                         }
-                    });
-                Some(path)
+                    })
+                    .ok();
+                (Some((path, dev_ino)), h)
             } else {
-                None
+                (None, None)
             };
 
         let mut queue = Vec::new();
@@ -749,7 +759,8 @@ impl DropView {
             send_progress_rx,
             send_progress_tx: Some(raw_prog_tx),
             wake_signal,
-            ui_wake_sock_path,
+            ui_wake_sock,
+            ui_wake_thread,
             tab: cfg.initial_tab,
             menu_bar: MenuBarState::new(Vec::new()),
             context_menu: None,
@@ -6525,7 +6536,7 @@ mod tests {
             let passed_cb = std::rc::Rc::clone(&passed);
             let cfg_dir = tmp.clone();
 
-            Application::with_platform(RenkuPlatform::new_headless(60)).run(move |cx| {
+            Application::with_platform(RenkuPlatform::new_headless_software(200)).run(move |cx| {
                 let theme = HaikuTheme::light();
                 let catalog = Catalog::load(Some("en"));
                 let launch = DropLaunchConfig {
@@ -6646,7 +6657,7 @@ mod tests {
             let passed_cb = std::rc::Rc::clone(&passed);
             let cfg_dir = tmp.clone();
 
-            Application::with_platform(RenkuPlatform::new_headless(60)).run(move |cx| {
+            Application::with_platform(RenkuPlatform::new_headless_software(200)).run(move |cx| {
                 let theme = HaikuTheme::dark();
                 let catalog = Catalog::load(Some("fr"));
                 let launch = DropLaunchConfig {

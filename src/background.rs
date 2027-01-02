@@ -9,8 +9,8 @@ use renku_drop_core::model::{
     BG_WAKE_SOCKET, DropSettings, LOCALSEND_DEFAULT_PORT, MAX_HISTORY_ENTRIES,
     MAX_TEXT_SNIPPET_BYTES, ReceiveMode, TransferHistoryEntry, TransferOutcome,
     atomic_write_private, bind_wake_socket, format_bytes, is_regular_file_nofollow, load_history,
-    ping_wake_socket, random_hex, remove_wake_socket, sanitize_display_text,
-    sanitize_display_text_capped, sanitize_multiline_text, save_history,
+    ping_wake_socket, ping_wake_socket_if_matching, random_hex, remove_wake_socket,
+    sanitize_display_text, sanitize_display_text_capped, sanitize_multiline_text, save_history,
 };
 use renku_drop_core::protocol::{IncomingOffer, OfferDecision, ServerEvent, start_drop_server};
 use renku_drop_core::tls::TlsIdentity;
@@ -430,9 +430,9 @@ pub fn run_background_receiver(
 
     // Event-driven control socket thread: blocks on `UnixDatagram::recv()` (0 Hz idle CPU)
     // and wakes immediately (<1ms) on GUI takeover or settings changes from Control Center.
-    let wake_sock_pair = bind_wake_socket(&cfg.settings_dir, BG_WAKE_SOCKET);
-    let (wake_sock_path, wake_thread) = match wake_sock_pair {
-        Some((sock, path)) => {
+    let wake_sock_triple = bind_wake_socket(&cfg.settings_dir, BG_WAKE_SOCKET);
+    let (wake_sock_info, wake_thread) = match wake_sock_triple {
+        Some((sock, path, dev_ino)) => {
             let wake_bg_tx = bg_tx.clone();
             let stop_wake = Arc::clone(&stop);
             let h = std::thread::Builder::new()
@@ -447,12 +447,13 @@ pub fn run_background_receiver(
                                 }
                                 let _ = wake_bg_tx.try_send(BgEvent::ControlWake);
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                             Err(_) => break,
                         }
                     }
                 })
                 .ok();
-            (Some(path), h)
+            (Some((path, dev_ino)), h)
         }
         None => (None, None),
     };
@@ -558,18 +559,22 @@ pub fn run_background_receiver(
     }
 
     stop.store(true, Ordering::SeqCst);
-    ping_wake_socket(&cfg.settings_dir, BG_WAKE_SOCKET);
+    let pinged_own_sock = wake_sock_info
+        .as_ref()
+        .is_some_and(|(path, dev_ino)| ping_wake_socket_if_matching(path, *dev_ino));
     drop(bg_rx);
     discovery.stop();
     server.stop();
     if let Some(handle) = srv_relay {
         let _ = handle.join();
     }
-    if let Some(handle) = wake_thread {
+    if let Some(handle) = wake_thread
+        && pinged_own_sock
+    {
         let _ = handle.join();
     }
-    if let Some(ref path) = wake_sock_path {
-        remove_wake_socket(path);
+    if let Some((ref path, dev_ino)) = wake_sock_info {
+        remove_wake_socket(path, dev_ino);
     }
     if let Some(handle) = active_alert_thread.take() {
         let _ = handle.join();
