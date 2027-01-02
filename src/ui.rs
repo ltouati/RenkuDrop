@@ -19,7 +19,7 @@ use gpui::{
     App, BoxShadow, ClipboardItem, Context, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StatefulInteractiveElement, Styled, TextRun, Window, div, img, point, px, rgb, rgba,
+    StatefulInteractiveElement, Styled, Task, TextRun, Window, div, img, point, px, rgb, rgba,
 };
 use renku_drop_core::discovery::{
     DiscoveryConfig, DiscoveryHandle, build_announcement, detect_local_ipv4, start_discovery,
@@ -27,11 +27,11 @@ use renku_drop_core::discovery::{
 use renku_drop_core::model::{
     DropSettings, LOCALSEND_DEFAULT_PORT, LOCALSEND_PROTOCOL_VERSION, LocalSendInfoDto,
     MAX_HISTORY_ENTRIES, MAX_OFFER_FILES, OutgoingFileItem, PeerDevice, ReceiveMode,
-    TransferDirection, TransferHistoryEntry, TransferOutcome, collect_files_from_path,
-    default_download_dir, format_bytes, format_epoch_short, format_speed,
+    TransferDirection, TransferHistoryEntry, TransferOutcome, UI_WAKE_SOCKET, bind_wake_socket,
+    collect_files_from_path, default_download_dir, format_bytes, format_epoch_short, format_speed,
     is_regular_file_nofollow, is_unsafe_display_char, load_history, now_epoch_secs,
-    safe_ui_scale, sanitize_alias, sanitize_display_text, sanitize_multiline_text, sanitize_pin,
-    sanitize_received_filename, save_history,
+    ping_wake_socket, remove_wake_socket, safe_ui_scale, sanitize_alias, sanitize_display_text,
+    sanitize_multiline_text, sanitize_pin, sanitize_received_filename, save_history,
 };
 use renku_drop_core::protocol::{
     DropServerHandle, IncomingOffer, OfferDecision, PeerTimeouts, RegisterError, SendError,
@@ -41,21 +41,87 @@ use renku_drop_core::protocol::{
 use renku_drop_core::tls::TlsIdentity;
 use renku_kit::animation::{Motion, RenkuAnimateExt};
 use renku_kit::{
-    DialogAction, DialogSpec, HaikuTheme, IconCache, MenuBarState, MenuItem, ScrollBarState,
-    flush_evicted_kit_images, menu_dropdown_width, renku_dialog_modal_animated,
+    CaretBlinkState, DialogAction, DialogSpec, HaikuTheme, IconCache, MenuBarState, MenuItem,
+    ScrollBarState, flush_evicted_kit_images, menu_dropdown_width, renku_dialog_modal_animated,
     renku_menu_bar_backdrop, renku_menu_bar_height, renku_menu_bar_interactive,
     renku_popup_menu_items, renku_vertical_scrollbar,
 };
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_CLIPBOARD_PASTE_BYTES: usize = 256 * 1024;
 const PEER_STALE_SECS: u64 = 90;
 const MAX_PEERS: usize = 128;
+
+struct WakeInner {
+    pending: bool,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+/// Zero-unsafe, 0 Hz idle event notification signal bridging blocking OS receiver
+/// threads to GPUI's async task executor.
+#[derive(Clone)]
+struct WakeSignal(Arc<Mutex<WakeInner>>);
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(WakeInner {
+            pending: false,
+            closed: false,
+            waker: None,
+        })))
+    }
+
+    fn notify(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.pending = true;
+            if let Some(w) = g.waker.take() {
+                w.wake();
+            }
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.closed = true;
+            if let Some(w) = g.waker.take() {
+                w.wake();
+            }
+        }
+    }
+
+    fn wait(&self) -> WakeWaitFuture {
+        WakeWaitFuture(Arc::clone(&self.0))
+    }
+}
+
+struct WakeWaitFuture(Arc<Mutex<WakeInner>>);
+
+impl Future for WakeWaitFuture {
+    type Output = bool;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let Ok(mut g) = self.0.lock() else {
+            return Poll::Ready(false);
+        };
+        if g.pending {
+            g.pending = false;
+            return Poll::Ready(true);
+        }
+        if g.closed {
+            return Poll::Ready(false);
+        }
+        g.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragTarget {
@@ -223,19 +289,38 @@ impl ModalTextInput {
         Some(taken)
     }
 
-    fn display_with_caret(&self, placeholder: &str, masked: bool) -> (String, bool) {
+    fn display_parts(&self, placeholder: &str, masked: bool) -> ModalInputDisplay {
         if self.text.is_empty() {
-            return (format!("{placeholder}|"), true);
+            return ModalInputDisplay {
+                before_caret: String::new(),
+                after_caret: String::new(),
+                placeholder: placeholder.to_string(),
+                is_empty: true,
+            };
         }
         let len = self.char_len();
         let c = self.cursor.min(len);
-        if masked {
-            (format!("{}|{}", "•".repeat(c), "•".repeat(len - c)), false)
+        let (before_caret, after_caret) = if masked {
+            ("•".repeat(c), "•".repeat(len - c))
         } else {
             let b = self.byte_index(c);
-            (format!("{}|{}", &self.text[..b], &self.text[b..]), false)
+            (self.text[..b].to_string(), self.text[b..].to_string())
+        };
+        ModalInputDisplay {
+            before_caret,
+            after_caret,
+            placeholder: String::new(),
+            is_empty: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModalInputDisplay {
+    before_caret: String,
+    after_caret: String,
+    placeholder: String,
+    is_empty: bool,
 }
 
 #[derive(Debug)]
@@ -311,7 +396,8 @@ pub struct DropView {
     settings_sig: Option<(SystemTime, u64, u64)>,
     local_ip: String,
     fingerprint: String,
-    identity: Arc<TlsIdentity>,
+    identity: Option<Arc<TlsIdentity>>,
+    tls_error: Option<String>,
     active_port: u16,
     use_https: bool,
     allow_bg_handoff: bool,
@@ -321,7 +407,9 @@ pub struct DropView {
     server_rx: mpsc::Receiver<ServerEvent>,
     peer_rx: mpsc::Receiver<PeerDevice>,
     send_progress_rx: mpsc::Receiver<TransferProgress>,
-    send_progress_tx: mpsc::Sender<TransferProgress>,
+    send_progress_tx: Option<mpsc::Sender<TransferProgress>>,
+    wake_signal: WakeSignal,
+    ui_wake_sock_path: Option<PathBuf>,
     tab: DropTab,
     menu_bar: MenuBarState,
     context_menu: Option<ContextMenuState>,
@@ -332,6 +420,7 @@ pub struct DropView {
     snippet: SnippetBuffer,
     snippet_focused: bool,
     snippet_selecting: bool,
+    caret_blink: CaretBlinkState,
     snippet_visual_rows: Vec<VisualRow>,
     snippet_visual_rev: u64,
     snippet_visual_cols: usize,
@@ -347,6 +436,9 @@ pub struct DropView {
     probing_ip: bool,
     active_filepanel: bool,
     status_toast: Option<(String, Instant)>,
+    toast_timer_task: Option<Task<()>>,
+    offer_timeout_task: Option<Task<()>>,
+    peer_expiry_task: Option<Task<()>>,
     queue_scroll: ScrollBarState,
     peers_scroll: ScrollBarState,
     history_scroll: ScrollBarState,
@@ -370,6 +462,16 @@ impl DropView {
         self.handed_off = true;
         self.shutdown.store(true, Ordering::SeqCst);
         self.cancel_send.store(true, Ordering::SeqCst);
+        self.wake_signal.close();
+        self.caret_blink.disarm();
+        self.toast_timer_task = None;
+        self.offer_timeout_task = None;
+        self.peer_expiry_task = None;
+        self.send_progress_tx = None;
+        if let Some(path) = self.ui_wake_sock_path.take() {
+            ping_wake_socket(&self.settings_dir, UI_WAKE_SOCKET);
+            remove_wake_socket(&path);
+        }
         if let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take() {
             let _ = offer.reply_tx.send(OfferDecision::Decline);
         }
@@ -399,6 +501,19 @@ impl DropView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let identity_res = TlsIdentity::load_or_generate(&cfg.settings_dir)
+            .or_else(|_| TlsIdentity::generate_ephemeral());
+        Self::new_with_identity(theme, catalog, cfg, identity_res, window, cx)
+    }
+
+    fn new_with_identity(
+        theme: HaikuTheme,
+        catalog: Catalog,
+        cfg: DropLaunchConfig,
+        identity_res: Result<TlsIdentity, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -411,67 +526,154 @@ impl DropView {
         let settings_sig = file_change_sig(&cfg.settings_dir.join("settings.json"));
 
         let history = load_history(&cfg.settings_dir);
-        let identity = Arc::new(
-            TlsIdentity::load_or_generate(&cfg.settings_dir)
-                .or_else(|_| TlsIdentity::generate_ephemeral())
-                .expect("TLS identity generation failed"),
-        );
-        let fingerprint = identity.fingerprint.clone();
+        let (identity, fingerprint, tls_error) = match identity_res {
+            Ok(id) => {
+                let fp = id.fingerprint.clone();
+                (Some(Arc::new(id)), fp, None)
+            }
+            Err(_) => (
+                None,
+                String::new(),
+                Some(
+                    catalog
+                        .tr("Could not initialize encrypted identity. Receiving is unavailable.")
+                        .to_string(),
+                ),
+            ),
+        };
         let local_ip = detect_local_ipv4();
 
-        let (server_tx, server_rx) = mpsc::sync_channel::<ServerEvent>(256);
-        let (peer_tx, peer_rx) = mpsc::sync_channel::<PeerDevice>(256);
-        let (send_progress_tx, send_progress_rx) = mpsc::channel::<TransferProgress>();
+        let wake_signal = WakeSignal::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
 
-        // Ask any running headless `--background` receiver to yield port 53317 before we bind.
-        // Re-signal every few attempts so a concurrently starting `--background` cannot miss it.
-        let bind_primary = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), desired_port);
-        let mut server_res = Err(String::new());
-        for attempt in 0..10 {
-            if attempt % 3 == 0 {
-                signal_gui_takeover(&cfg.settings_dir);
-            }
-            server_res = start_drop_server(
-                bind_primary,
-                (*identity).clone(),
-                settings.clone(),
-                cfg.use_https,
-                server_tx.clone(),
-            );
-            if server_res.is_ok() || attempt == 9 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
-        let server_res = server_res.or_else(|_| {
-            start_drop_server(
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                (*identity).clone(),
-                settings.clone(),
-                cfg.use_https,
-                server_tx,
-            )
-        });
+        let (raw_server_tx, raw_server_rx) = mpsc::sync_channel::<ServerEvent>(256);
+        let (ui_server_tx, server_rx) = mpsc::sync_channel::<ServerEvent>(256);
+        let (raw_peer_tx, raw_peer_rx) = mpsc::sync_channel::<PeerDevice>(256);
+        let (ui_peer_tx, peer_rx) = mpsc::sync_channel::<PeerDevice>(256);
+        let (raw_prog_tx, raw_prog_rx) = mpsc::channel::<TransferProgress>();
+        let (ui_prog_tx, send_progress_rx) = mpsc::channel::<TransferProgress>();
 
-        let (server_handle, active_port, server_listening) = match server_res {
-            Ok(h) => {
-                let p = h.local_addr.port();
-                (Some(h), p, true)
-            }
-            Err(_) => (None, desired_port, false),
-        };
+        let (server_handle, active_port, server_listening, discovery_handle) =
+            if let Some(ref ident) = identity {
+                // Ask any running headless `--background` receiver to yield port 53317 before we bind.
+                // Re-signal every few attempts so a concurrently starting `--background` cannot miss it.
+                let bind_primary =
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), desired_port);
+                let mut server_res = Err(String::new());
+                for attempt in 0..10 {
+                    if attempt % 3 == 0 {
+                        signal_gui_takeover(&cfg.settings_dir);
+                    }
+                    server_res = start_drop_server(
+                        bind_primary,
+                        (**ident).clone(),
+                        settings.clone(),
+                        cfg.use_https,
+                        raw_server_tx.clone(),
+                    );
+                    if server_res.is_ok() || attempt == 9 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                let server_res = server_res.or_else(|_| {
+                    start_drop_server(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                        (**ident).clone(),
+                        settings.clone(),
+                        cfg.use_https,
+                        raw_server_tx,
+                    )
+                });
 
-        let discovery_handle = Some(start_discovery(
-            DiscoveryConfig {
-                alias: settings.alias.clone(),
-                fingerprint: fingerprint.clone(),
-                identity: Some(Arc::clone(&identity)),
-                multicast_port: LOCALSEND_DEFAULT_PORT,
-                server_port: if server_listening { active_port } else { 0 },
-                protocol: if cfg.use_https { "https" } else { "http" }.to_string(),
-            },
-            peer_tx,
-        ));
+                let (srv_h, port, listening) = match server_res {
+                    Ok(h) => {
+                        let p = h.local_addr.port();
+                        (Some(h), p, true)
+                    }
+                    Err(_) => (None, desired_port, false),
+                };
+
+                let disc_h = Some(start_discovery(
+                    DiscoveryConfig {
+                        alias: settings.alias.clone(),
+                        fingerprint: fingerprint.clone(),
+                        identity: Some(Arc::clone(ident)),
+                        multicast_port: LOCALSEND_DEFAULT_PORT,
+                        server_port: if listening { port } else { 0 },
+                        protocol: if cfg.use_https { "https" } else { "http" }.to_string(),
+                    },
+                    raw_peer_tx,
+                ));
+                (srv_h, port, listening, disc_h)
+            } else {
+                drop(raw_server_tx);
+                drop(raw_peer_tx);
+                (None, desired_port, false, None)
+            };
+
+        // Event-driven bridge threads: block on OS channel receivers (0 Hz idle CPU)
+        // and signal the GPUI async task only when an event actually arrives.
+        let wake_srv = wake_signal.clone();
+        let _ = std::thread::Builder::new()
+            .name("renku-drop-ui-srv-wake".to_string())
+            .spawn(move || {
+                while let Ok(ev) = raw_server_rx.recv() {
+                    if ui_server_tx.send(ev).is_err() {
+                        break;
+                    }
+                    wake_srv.notify();
+                }
+            });
+
+        let wake_peer = wake_signal.clone();
+        let _ = std::thread::Builder::new()
+            .name("renku-drop-ui-peer-wake".to_string())
+            .spawn(move || {
+                while let Ok(peer) = raw_peer_rx.recv() {
+                    if ui_peer_tx.send(peer).is_err() {
+                        break;
+                    }
+                    wake_peer.notify();
+                }
+            });
+
+        let wake_prog = wake_signal.clone();
+        let _ = std::thread::Builder::new()
+            .name("renku-drop-ui-prog-wake".to_string())
+            .spawn(move || {
+                while let Ok(prog) = raw_prog_rx.recv() {
+                    if ui_prog_tx.send(prog).is_err() {
+                        break;
+                    }
+                    wake_prog.notify();
+                }
+            });
+
+        let ui_wake_sock_path =
+            if let Some((sock, path)) = bind_wake_socket(&cfg.settings_dir, UI_WAKE_SOCKET) {
+                let wake_ctl = wake_signal.clone();
+                let shut_ctl = Arc::clone(&shutdown);
+                let _ = std::thread::Builder::new()
+                    .name("renku-drop-ui-ctl-wake".to_string())
+                    .spawn(move || {
+                        let mut buf = [0u8; 8];
+                        while !shut_ctl.load(Ordering::Relaxed) {
+                            match sock.recv(&mut buf) {
+                                Ok(_) => {
+                                    if shut_ctl.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    wake_ctl.notify();
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                Some(path)
+            } else {
+                None
+            };
 
         let mut queue = Vec::new();
         for path in cfg.initial_files {
@@ -484,14 +686,12 @@ impl DropView {
             }
         }
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_poll = Arc::clone(&shutdown);
+        // Event-driven GPUI async task: sleeps at 0 Hz until `wake_signal.notify()`.
+        let wake_task = wake_signal.clone();
+        let shutdown_task = Arc::clone(&shutdown);
         cx.spawn(async move |this, cx| {
-            while !shutdown_poll.load(Ordering::Relaxed) {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                if shutdown_poll.load(Ordering::Relaxed) {
+            while wake_task.wait().await {
+                if shutdown_task.load(Ordering::Relaxed) {
                     break;
                 }
                 let ok = this.update(cx, |view, cx| {
@@ -502,6 +702,14 @@ impl DropView {
                 if ok.is_err() {
                     break;
                 }
+            }
+        })
+        .detach();
+
+        // Sync external settings.json changes immediately when the window regains focus.
+        cx.observe_window_activation(window, |this, _window, cx| {
+            if this.poll_events(cx) {
+                cx.notify();
             }
         })
         .detach();
@@ -529,6 +737,7 @@ impl DropView {
             local_ip,
             fingerprint,
             identity,
+            tls_error,
             active_port,
             use_https: cfg.use_https,
             allow_bg_handoff: cfg.allow_bg_handoff,
@@ -538,7 +747,9 @@ impl DropView {
             server_rx,
             peer_rx,
             send_progress_rx,
-            send_progress_tx,
+            send_progress_tx: Some(raw_prog_tx),
+            wake_signal,
+            ui_wake_sock_path,
             tab: cfg.initial_tab,
             menu_bar: MenuBarState::new(Vec::new()),
             context_menu: None,
@@ -549,6 +760,7 @@ impl DropView {
             snippet: SnippetBuffer::new(""),
             snippet_focused: false,
             snippet_selecting: false,
+            caret_blink: CaretBlinkState::new(),
             snippet_visual_rows: Vec::new(),
             snippet_visual_rev: 0,
             snippet_visual_cols: 0,
@@ -564,6 +776,9 @@ impl DropView {
             probing_ip: false,
             active_filepanel: false,
             status_toast: None,
+            toast_timer_task: None,
+            offer_timeout_task: None,
+            peer_expiry_task: None,
             queue_scroll: ScrollBarState::new(),
             peers_scroll: ScrollBarState::new(),
             history_scroll: ScrollBarState::new(),
@@ -689,13 +904,73 @@ impl DropView {
 
     fn set_toast(&mut self, msg: String, cx: &mut Context<Self>) {
         self.status_toast = Some((sanitize_display_text(&msg), Instant::now()));
-        cx.spawn(async move |this, cx| {
+        self.toast_timer_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_secs(4))
                 .await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+            let _ = this.update(cx, |view, cx| {
+                if let Some((_, ts)) = &view.status_toast
+                    && ts.elapsed() >= Duration::from_secs(4)
+                {
+                    view.status_toast = None;
+                }
+                view.toast_timer_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn arm_offer_timeout(&mut self, cx: &mut Context<Self>) {
+        self.offer_timeout_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(ActiveDialog::IncomingOffer { received_at, .. }) = &view.dialog
+                    && received_at.elapsed() >= Duration::from_secs(60)
+                    && let Some(ActiveDialog::IncomingOffer { offer, .. }) = view.dialog.take()
+                {
+                    let _ = offer.reply_tx.send(OfferDecision::Decline);
+                    cx.notify();
+                }
+                view.offer_timeout_task = None;
+            });
+        }));
+    }
+
+    fn schedule_peer_expiry(&mut self, cx: &mut Context<Self>) {
+        let now = now_epoch_secs();
+        let Some(oldest_epoch) = self.peers.iter().map(|p| p.last_seen_epoch).min() else {
+            self.peer_expiry_task = None;
+            return;
+        };
+        let age = now.saturating_sub(oldest_epoch);
+        let wait_secs = PEER_STALE_SECS.saturating_sub(age).saturating_add(1).max(1);
+        self.peer_expiry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(wait_secs))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let now = now_epoch_secs();
+                let before = view.peers.len();
+                view.peers
+                    .retain(|p| now.saturating_sub(p.last_seen_epoch) <= PEER_STALE_SECS);
+                view.schedule_peer_expiry(cx);
+                if view.peers.len() != before {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn active_modal_has_caret(&self) -> bool {
+        match &self.dialog {
+            Some(ActiveDialog::EnterPin { pin, .. }) => !pin.selected_all,
+            Some(ActiveDialog::ConnectIp { input, .. })
+            | Some(ActiveDialog::RenameDevice { input, .. })
+            | Some(ActiveDialog::ConfigurePin { input }) => !input.selected_all,
+            _ => false,
+        }
     }
 
     fn local_info(&self) -> LocalSendInfoDto {
@@ -767,15 +1042,20 @@ impl DropView {
             }
         }
 
+        let mut peers_changed = false;
         while let Ok(peer) = self.peer_rx.try_recv() {
             self.upsert_peer(peer);
+            peers_changed = true;
             dirty = true;
         }
 
         while let Ok(ev) = self.server_rx.try_recv() {
             dirty = true;
             match ev {
-                ServerEvent::PeerRegistered(p) => self.upsert_peer(p),
+                ServerEvent::PeerRegistered(p) => {
+                    self.upsert_peer(p);
+                    peers_changed = true;
+                }
                 ServerEvent::IncomingOffer(offer) => {
                     if self.dialog.is_none() {
                         self.clear_transient_state();
@@ -783,6 +1063,7 @@ impl DropView {
                             offer,
                             received_at: Instant::now(),
                         });
+                        self.arm_offer_timeout(cx);
                     } else {
                         let _ = offer.reply_tx.send(OfferDecision::Decline);
                     }
@@ -806,6 +1087,7 @@ impl DropView {
                         {
                             let _ = offer.reply_tx.send(OfferDecision::Decline);
                         }
+                        self.offer_timeout_task = None;
                         self.set_toast(self.catalog.tr("Transfer canceled").to_string(), cx);
                     }
                 }
@@ -831,6 +1113,7 @@ impl DropView {
                         && let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take()
                     {
                         let _ = offer.reply_tx.send(OfferDecision::Decline);
+                        self.offer_timeout_task = None;
                     }
                     let msg = match entry.outcome {
                         TransferOutcome::Completed => self.catalog.tr("Transfer complete").to_string(),
@@ -858,7 +1141,11 @@ impl DropView {
         self.peers
             .retain(|p| now.saturating_sub(p.last_seen_epoch) <= PEER_STALE_SECS);
         if self.peers.len() != before {
+            peers_changed = true;
             dirty = true;
+        }
+        if peers_changed {
+            self.schedule_peer_expiry(cx);
         }
 
         if let Some(ActiveDialog::IncomingOffer { received_at, .. }) = &self.dialog
@@ -867,6 +1154,7 @@ impl DropView {
             if let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take() {
                 let _ = offer.reply_tx.send(OfferDecision::Decline);
             }
+            self.offer_timeout_task = None;
             dirty = true;
         }
 
@@ -962,18 +1250,27 @@ impl DropView {
             cx.notify();
             return;
         }
+        if peer.is_https() && self.identity.is_none() {
+            self.set_toast(
+                self.catalog
+                    .tr("Could not initialize encrypted identity. Receiving is unavailable.")
+                    .to_string(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         self.sending = true;
         self.cancel_send.store(false, Ordering::SeqCst);
         let cancel = Arc::clone(&self.cancel_send);
         let local_info = self.local_info();
-        let client_id = Arc::clone(&self.identity);
+        let client_id = self.identity.as_ref().map(Arc::clone);
         let prog_tx = self.send_progress_tx.clone();
         let peer_clone = peer.clone();
         let kind_clone = kind.clone();
         let ok_msg = self.catalog.tr("Transfer complete").to_string();
         let declined_msg = self.catalog.tr("Transfer declined").to_string();
         let canceled_msg = self.catalog.tr("Transfer canceled").to_string();
-        let fail_prefix = self.catalog.tr("Transfer failed").to_string();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -984,16 +1281,16 @@ impl DropView {
                         PendingSendKind::Files(items) => send_files_to_peer(
                             &peer_clone,
                             &local_info,
-                            Some(&client_id),
+                            client_id.as_deref(),
                             items,
                             pin.as_deref(),
                             &cancel,
-                            Some(&prog_tx),
+                            prog_tx.as_ref(),
                         ),
                         PendingSendKind::Text(txt) => send_text_to_peer(
                             &peer_clone,
                             &local_info,
-                            Some(&client_id),
+                            client_id.as_deref(),
                             txt,
                             pin.as_deref(),
                         ),
@@ -1019,6 +1316,7 @@ impl DropView {
                     Err(SendError::PinRequired) => {
                         if !matches!(view.dialog, Some(ActiveDialog::IncomingOffer { .. })) {
                             view.clear_transient_state();
+                            view.caret_blink.reset();
                             view.dialog = Some(ActiveDialog::EnterPin {
                                 peer,
                                 kind,
@@ -1039,7 +1337,8 @@ impl DropView {
                         view.set_toast(canceled_msg, cx);
                     }
                     Err(SendError::Protocol(e)) => {
-                        view.set_toast(format!("{fail_prefix}: {e}"), cx);
+                        let friendly = view.catalog.friendly_protocol_error(&e);
+                        view.set_toast(friendly, cx);
                     }
                 }
                 cx.notify();
@@ -1074,8 +1373,9 @@ impl DropView {
                 }
                 return;
             }
-        } else if trimmed.matches(':').count() == 1 {
-            let (h, p) = trimmed.rsplit_once(':').unwrap();
+        } else if trimmed.matches(':').count() == 1
+            && let Some((h, p)) = trimmed.rsplit_once(':')
+        {
             match p.parse::<u16>() {
                 Ok(n) if n > 0 => (h.trim().to_string(), n),
                 _ => {
@@ -1094,12 +1394,23 @@ impl DropView {
             }
             return;
         }
+        if self.use_https && self.identity.is_none() {
+            let msg = self
+                .catalog
+                .tr("Could not initialize encrypted identity. Receiving is unavailable.")
+                .to_string();
+            if let Some(ActiveDialog::ConnectIp { error, .. }) = &mut self.dialog {
+                *error = Some(msg);
+            } else {
+                self.set_toast(msg, cx);
+            }
+            return;
+        }
 
         self.probing_ip = true;
         let ok_msg = self.catalog.tr("Device connected").to_string();
-        let fail_msg = self.catalog.tr("Could not reach device").to_string();
         let own_fp = self.fingerprint.clone();
-        let client_id = Arc::clone(&self.identity);
+        let client_id = self.identity.as_ref().map(Arc::clone);
         let announced_port = if self.server_listening {
             self.active_port
         } else {
@@ -1122,7 +1433,7 @@ impl DropView {
                         port,
                         use_https,
                         None,
-                        Some(&client_id),
+                        client_id.as_deref(),
                         &local_ann,
                         PeerTimeouts {
                             connect: Duration::from_secs(3),
@@ -1135,7 +1446,7 @@ impl DropView {
                             port,
                             use_https,
                             Some(&own_fp),
-                            Some(&client_id),
+                            client_id.as_deref(),
                         ),
                         Err(err) => Err(err.to_string()),
                     }
@@ -1149,14 +1460,16 @@ impl DropView {
                             view.dialog = None;
                         }
                         view.upsert_peer(peer);
+                        view.schedule_peer_expiry(cx);
                         view.tab = DropTab::Send;
                         view.set_toast(ok_msg, cx);
                     }
                     Err(e) => {
+                        let friendly = view.catalog.friendly_connect_error(&e);
                         if let Some(ActiveDialog::ConnectIp { error, .. }) = &mut view.dialog {
-                            *error = Some(format!("{fail_msg}: {e}"));
+                            *error = Some(friendly);
                         } else {
-                            view.set_toast(format!("{fail_msg}: {e}"), cx);
+                            view.set_toast(friendly, cx);
                         }
                     }
                 }
@@ -1178,6 +1491,7 @@ impl DropView {
             }
             DropCmd::ConnectByIp => {
                 self.clear_transient_state();
+                self.caret_blink.reset();
                 self.dialog = Some(ActiveDialog::ConnectIp {
                     input: ModalTextInput::new("", 64),
                     error: None,
@@ -1224,6 +1538,7 @@ impl DropView {
                 {
                     let clean = sanitize_multiline_text(&txt);
                     self.snippet_focused = true;
+                    self.caret_blink.reset();
                     let _ = self.snippet.insert_str(&clean);
                 }
             }
@@ -1248,12 +1563,14 @@ impl DropView {
             }
             DropCmd::ConfigurePin => {
                 self.clear_transient_state();
+                self.caret_blink.reset();
                 self.dialog = Some(ActiveDialog::ConfigurePin {
                     input: ModalTextInput::new(self.settings.pin.clone().unwrap_or_default(), 16),
                 });
             }
             DropCmd::RenameDevice => {
                 self.clear_transient_state();
+                self.caret_blink.reset();
                 self.dialog = Some(ActiveDialog::RenameDevice {
                     input: ModalTextInput::new(self.settings.alias.clone(), 48),
                     error: None,
@@ -1341,6 +1658,7 @@ impl DropView {
             if key == "escape" {
                 if let Some(ActiveDialog::IncomingOffer { offer, .. }) = self.dialog.take() {
                     let _ = offer.reply_tx.send(OfferDecision::Decline);
+                    self.offer_timeout_task = None;
                 } else {
                     self.dialog = None;
                 }
@@ -1356,15 +1674,19 @@ impl DropView {
             match self.dialog.as_mut() {
                 Some(ActiveDialog::EnterPin { pin, error, .. }) => {
                     Self::handle_modal_input_key(pin, Some(error), key, key_char, cmd_mod, cx);
+                    self.caret_blink.reset();
                 }
                 Some(ActiveDialog::ConnectIp { input, error }) => {
                     Self::handle_modal_input_key(input, Some(error), key, key_char, cmd_mod, cx);
+                    self.caret_blink.reset();
                 }
                 Some(ActiveDialog::RenameDevice { input, error }) => {
                     Self::handle_modal_input_key(input, Some(error), key, key_char, cmd_mod, cx);
+                    self.caret_blink.reset();
                 }
                 Some(ActiveDialog::ConfigurePin { input }) => {
                     Self::handle_modal_input_key(input, None, key, key_char, cmd_mod, cx);
+                    self.caret_blink.reset();
                 }
                 _ => {}
             }
@@ -1421,6 +1743,7 @@ impl DropView {
         if self.tab == DropTab::Send && self.snippet_focused {
             self.context_menu = None;
             self.snippet_follow_cursor = true;
+            self.caret_blink.reset();
             let ext = mods.shift;
             match key {
                 "left" => self.snippet.move_left_ext(ext),
@@ -1458,6 +1781,7 @@ impl DropView {
     fn confirm_active_dialog(&mut self, cx: &mut Context<Self>) {
         match self.dialog.take() {
             Some(ActiveDialog::IncomingOffer { offer, .. }) => {
+                self.offer_timeout_task = None;
                 let _ = offer.reply_tx.send(OfferDecision::Accept);
             }
             Some(ActiveDialog::EnterPin { peer, kind, pin, .. }) => {
@@ -1662,6 +1986,13 @@ impl Render for DropView {
             window.focus(&self.focus_handle, cx);
         }
 
+        let caret_active = self.active_modal_has_caret()
+            || (self.dialog.is_none()
+                && self.tab == DropTab::Send
+                && self.snippet_focused
+                && !self.snippet.has_selection());
+        self.caret_blink.ensure(caret_active, cx);
+
         let pal = self.colors();
         let s = self.ui_scale();
         let vp = window.viewport_size();
@@ -1670,13 +2001,19 @@ impl Render for DropView {
 
         let menu_bar_h = renku_menu_bar_height(&self.theme);
         let top_bar_h = (50.0 * s).round();
+        let tls_banner_h = if self.tls_error.is_some() {
+            (36.0 * s).round()
+        } else {
+            0.0
+        };
         let progress_h = if self.active_progress.is_some() {
             (46.0 * s).round()
         } else {
             0.0
         };
         let status_bar_h = (28.0 * s).round();
-        let body_h = (vp_h - menu_bar_h - top_bar_h - progress_h - status_bar_h).max(200.0);
+        let body_h =
+            (vp_h - menu_bar_h - top_bar_h - tls_banner_h - progress_h - status_bar_h).max(200.0);
 
         let menu_spec = build_drop_menus(
             &self.catalog,
@@ -1732,7 +2069,23 @@ impl Render for DropView {
         );
 
         let top_bar_el = self.render_top_bar(pal, s, top_bar_h, cx);
-        let body_y = menu_bar_h + top_bar_h;
+        let tls_banner_el = self.tls_error.as_ref().map(|msg| {
+            div()
+                .id("tls-error-banner")
+                .w_full()
+                .h(px(tls_banner_h))
+                .px(px((16.0 * s).round()))
+                .bg(rgb(pal.danger_soft))
+                .border_b_1()
+                .border_color(rgb(pal.danger))
+                .flex()
+                .items_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(pal.danger))
+                .child(msg.clone())
+        });
+        let body_y = menu_bar_h + top_bar_h + tls_banner_h;
         let body_el = match self.tab {
             DropTab::Send => self
                 .render_send_tab(pal, s, vp_w, body_y, body_h, window, cx)
@@ -1771,6 +2124,7 @@ impl Render for DropView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(menu_bar_el)
             .child(top_bar_el)
+            .children(tls_banner_el)
             .child(
                 div()
                     .flex_1()
@@ -2349,7 +2703,10 @@ impl DropView {
                                         .text_color(rgb(pal.muted))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .child(format!("{addr_str}  ·  ID {short_fp}")),
+                                        .child(format!(
+                                            "{addr_str}  ·  {}",
+                                            self.catalog.tr_fmt("ID {id}", &[("{id}", &short_fp)])
+                                        )),
                                 ),
                         )
                         .child(
@@ -2793,6 +3150,9 @@ impl DropView {
                     .get(vrow_idx + 1)
                     .is_none_or(|nxt| nxt.line_idx != line_idx);
                 let show_caret = self.snippet_focused
+                    && self.dialog.is_none()
+                    && !self.snippet.has_selection()
+                    && self.caret_blink.is_visible()
                     && line_idx == self.snippet.cursor_line
                     && self.snippet.cursor_col >= vr.start_char
                     && (self.snippet.cursor_col < vr.end_char
@@ -2844,14 +3204,19 @@ impl DropView {
                         .absolute()
                         .top(px(2.0))
                         .left(px(cx_px))
-                        .w(px(2.0))
+                        .w(px(1.5))
                         .h(px((row_h - 4.0).max(12.0)))
                         .bg(rgb(pal.accent))
                 });
 
                 shapes.push((vr.clone(), shaped));
                 let local_idx = shapes.len() - 1;
-                let row_text = if vr.display_text.is_empty() {
+                let show_empty_placeholder = self.snippet.is_empty() && vrow_idx == 0;
+                let row_text = if show_empty_placeholder {
+                    self.catalog
+                        .tr("Type or paste text to send to any nearby device…")
+                        .to_string()
+                } else if vr.display_text.is_empty() {
                     " ".to_string()
                 } else {
                     vr.display_text.clone()
@@ -2865,7 +3230,11 @@ impl DropView {
                         .h(px(row_h))
                         .flex_shrink_0()
                         .text_size(px(font_px))
-                        .text_color(rgb(pal.text))
+                        .text_color(rgb(if show_empty_placeholder {
+                            pal.muted
+                        } else {
+                            pal.text
+                        }))
                         .flex()
                         .items_center()
                         .overflow_hidden()
@@ -2876,6 +3245,7 @@ impl DropView {
                                 cx.stop_propagation();
                                 this.context_menu = None;
                                 this.snippet_focused = true;
+                                this.caret_blink.reset();
                                 if let Some((vr_ref, sh_ref)) =
                                     this.snippet_visible_shapes.get(local_idx)
                                 {
@@ -2941,6 +3311,7 @@ impl DropView {
                     cx.stop_propagation();
                     this.context_menu = None;
                     this.snippet_focused = true;
+                    this.caret_blink.reset();
                     let last = this.snippet.lines.len().saturating_sub(1);
                     let col = this.snippet.line_len(last);
                     this.snippet.set_cursor_ext(last, col, ev.modifiers.shift);
@@ -2953,6 +3324,7 @@ impl DropView {
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.snippet_focused = true;
+                    this.caret_blink.reset();
                     this.open_context_menu(
                         f32::from(ev.position.x),
                         f32::from(ev.position.y),
@@ -3608,15 +3980,12 @@ impl DropView {
     }
 
     fn render_status_bar(&self, pal: DropPalette, s: f32, bar_h: f32) -> impl IntoElement + use<> {
-        let server_text = if !self.server_listening || self.settings.receive_mode == ReceiveMode::Off {
+        let server_text = if self.settings.receive_mode == ReceiveMode::Off {
             self.catalog.tr("Receiving paused").to_string()
+        } else if !self.server_listening || self.tls_error.is_some() {
+            self.catalog.tr("Receiving unavailable").to_string()
         } else {
-            format!(
-                "{} {}:{}",
-                self.catalog.tr("Listening on"),
-                self.local_ip,
-                self.active_port
-            )
+            self.catalog.tr("Ready to receive").to_string()
         };
         let left_text = match &self.status_toast {
             Some((t, _)) => format!("{t}  ·  {server_text}"),
@@ -3878,29 +4247,13 @@ impl DropView {
         match dlg {
             ActiveDialog::IncomingOffer { offer, .. } => {
                 let short_fp: String = offer.sender_fingerprint.chars().take(8).collect();
-                let subtitle = if offer.text_preview.is_some() {
-                    format!(
-                        "{} ({}) {} {}",
-                        offer.sender_alias,
-                        offer.sender_ip,
-                        self.catalog.tr("wants to send you"),
-                        self.catalog.tr("a text message")
-                    )
-                } else {
-                    let file_unit = if offer.files.len() == 1 {
-                        self.catalog.tr("file")
-                    } else {
-                        self.catalog.tr("files")
-                    };
-                    format!(
-                        "{} ({}) {} {} {file_unit} ({})",
-                        offer.sender_alias,
-                        offer.sender_ip,
-                        self.catalog.tr("wants to send you"),
-                        offer.files.len(),
-                        format_bytes(offer.total_bytes)
-                    )
-                };
+                let subtitle = self.catalog.format_incoming_offer_subtitle(
+                    &offer.sender_alias,
+                    &offer.sender_ip,
+                    offer.text_preview.is_some(),
+                    offer.files.len(),
+                    offer.total_bytes,
+                );
                 let mut rows: Vec<gpui::AnyElement> = Vec::new();
                 if let Some(ref txt) = offer.text_preview {
                     rows.push(
@@ -3978,6 +4331,7 @@ impl DropView {
                             if let Some(ActiveDialog::IncomingOffer { offer: o, .. }) =
                                 this.dialog.take()
                             {
+                                this.offer_timeout_task = None;
                                 let dec = if idx == 1 {
                                     OfferDecision::Accept
                                 } else {
@@ -3991,12 +4345,11 @@ impl DropView {
                 ))
             }
             ActiveDialog::EnterPin { pin, error, .. } => {
-                let (masked, is_ph) = pin.display_with_caret(self.catalog.tr("PIN…"), true);
+                let parts = pin.display_parts(self.catalog.tr("PIN…"), true);
                 let body = self.text_input_modal_body(
                     pal,
                     s,
-                    masked,
-                    is_ph,
+                    parts,
                     pin.selected_all,
                     error.as_deref(),
                 );
@@ -4022,13 +4375,11 @@ impl DropView {
                 ))
             }
             ActiveDialog::ConnectIp { input, error } => {
-                let (display, is_ph) =
-                    input.display_with_caret(self.catalog.tr("IP address…"), false);
+                let parts = input.display_parts(self.catalog.tr("IP address…"), false);
                 let body = self.text_input_modal_body(
                     pal,
                     s,
-                    display,
-                    is_ph,
+                    parts,
                     input.selected_all,
                     error.as_deref(),
                 );
@@ -4054,13 +4405,11 @@ impl DropView {
                 ))
             }
             ActiveDialog::RenameDevice { input, error } => {
-                let (display, is_ph) =
-                    input.display_with_caret(self.catalog.tr("Device name…"), false);
+                let parts = input.display_parts(self.catalog.tr("Device name…"), false);
                 let body = self.text_input_modal_body(
                     pal,
                     s,
-                    display,
-                    is_ph,
+                    parts,
                     input.selected_all,
                     error.as_deref(),
                 );
@@ -4086,9 +4435,9 @@ impl DropView {
                 ))
             }
             ActiveDialog::ConfigurePin { input } => {
-                let (display, is_ph) = input.display_with_caret(self.catalog.tr("PIN…"), true);
+                let parts = input.display_parts(self.catalog.tr("PIN…"), true);
                 let body =
-                    self.text_input_modal_body(pal, s, display, is_ph, input.selected_all, None);
+                    self.text_input_modal_body(pal, s, parts, input.selected_all, None);
                 let spec = DialogSpec::new(self.catalog.tr("Set Receive PIN"))
                     .subtitle(self.catalog.tr("Require a PIN before accepting incoming transfers. Leave empty to disable."))
                     .action(DialogAction::standard(self.catalog.tr("Cancel")))
@@ -4117,11 +4466,56 @@ impl DropView {
         &self,
         pal: DropPalette,
         s: f32,
-        text: String,
-        is_placeholder: bool,
+        parts: ModalInputDisplay,
         selected_all: bool,
         error: Option<&str>,
     ) -> gpui::Div {
+        let show_caret = !selected_all && self.caret_blink.is_visible();
+        let caret_h = (15.0 * s).round().max(12.0);
+        let caret_anchor = move || {
+            div()
+                .relative()
+                .w(px(0.0))
+                .h(px(caret_h))
+                .flex_shrink_0()
+                .when(show_caret, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .w(px(1.5))
+                            .h(px(caret_h))
+                            .bg(rgb(pal.accent)),
+                    )
+                })
+        };
+
+        let content = if parts.is_empty {
+            div()
+                .flex()
+                .items_center()
+                .text_color(rgb(pal.muted))
+                .child(caret_anchor())
+                .child(parts.placeholder)
+        } else if selected_all {
+            let full = format!("{}{}", parts.before_caret, parts.after_caret);
+            div()
+                .px(px(2.0))
+                .rounded(px(2.0))
+                .bg(rgb(pal.accent_soft))
+                .text_color(rgb(pal.text))
+                .child(full)
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .text_color(rgb(pal.text))
+                .when(!parts.before_caret.is_empty(), |d| d.child(parts.before_caret))
+                .child(caret_anchor())
+                .when(!parts.after_caret.is_empty(), |d| d.child(parts.after_caret))
+        };
+
         div()
             .w_full()
             .flex()
@@ -4142,15 +4536,10 @@ impl DropView {
                     }))
                     .flex()
                     .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_sm()
-                    .text_color(rgb(if is_placeholder { pal.muted } else { pal.text }))
-                    .child(
-                        div()
-                            .when(selected_all && !is_placeholder, |d| {
-                                d.px(px(2.0)).rounded(px(2.0)).bg(rgb(pal.accent_soft))
-                            })
-                            .child(text),
-                    ),
+                    .child(content),
             )
             .children(error.map(|e| {
                 div()
@@ -4499,6 +4888,33 @@ mod tests {
             &PendingSendKind::Text("old sent text".into()),
         );
         assert_eq!(snippet.text(), "newly typed");
+    }
+
+    #[test]
+    fn modal_text_input_display_parts_never_appends_pipe_to_placeholder() {
+        let empty_pin = ModalTextInput::new("", 16);
+        let parts = empty_pin.display_parts("PIN…", true);
+        assert!(parts.is_empty);
+        assert_eq!(parts.placeholder, "PIN…");
+        assert!(parts.before_caret.is_empty());
+        assert!(parts.after_caret.is_empty());
+        assert!(!parts.placeholder.contains('|'));
+
+        let mut pin = ModalTextInput::new("1234", 16);
+        pin.move_left();
+        let masked = pin.display_parts("PIN…", true);
+        assert!(!masked.is_empty);
+        assert_eq!(masked.before_caret, "•••");
+        assert_eq!(masked.after_caret, "•");
+        assert!(!masked.before_caret.contains('|') && !masked.after_caret.contains('|'));
+
+        let mut ip = ModalTextInput::new("192.168.1.5", 64);
+        ip.move_home();
+        ip.move_right();
+        let plain = ip.display_parts("IP address…", false);
+        assert!(!plain.is_empty);
+        assert_eq!(plain.before_caret, "1");
+        assert_eq!(plain.after_caret, "92.168.1.5");
     }
 
     mod headless_ui_tests {
@@ -6087,6 +6503,222 @@ mod tests {
                 passed.get(),
                 "headless queue, history & loopback send test must finish"
             );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn headless_blinking_caret_arms_on_focus_and_disarms_to_zero_hz_when_idle() {
+            let tmp = make_temp_dir("caret_blink");
+            let dl = tmp.join("dl");
+            std::fs::create_dir_all(&dl).unwrap();
+            DropSettings {
+                alias: "CaretHost".into(),
+                receive_mode: ReceiveMode::AskFirst,
+                pin: None,
+                download_dir: dl.clone(),
+                port: 0,
+            }
+            .save_to_dir(&tmp)
+            .unwrap();
+
+            let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let passed_cb = std::rc::Rc::clone(&passed);
+            let cfg_dir = tmp.clone();
+
+            Application::with_platform(RenkuPlatform::new_headless(60)).run(move |cx| {
+                let theme = HaikuTheme::light();
+                let catalog = Catalog::load(Some("en"));
+                let launch = DropLaunchConfig {
+                    settings_dir: cfg_dir,
+                    download_dir_override: Some(dl),
+                    port_override: Some(0),
+                    use_https: false,
+                    allow_bg_handoff: false,
+                    initial_tab: DropTab::Send,
+                    initial_files: Vec::new(),
+                };
+                let bounds = Bounds::centered(None, size(px(960.0), px(620.0)), cx);
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        cx.new(|cx| DropView::new(theme, catalog, launch, window, cx))
+                    },
+                );
+                let passed_win = std::rc::Rc::clone(&passed_cb);
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: gpui::AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+
+                    // 1. Unfocused on startup -> 0 Hz (timer disarmed)
+                    assert!(
+                        !handle
+                            .update(cx, |v, _, _| v.caret_blink.is_timer_armed())
+                            .unwrap(),
+                        "caret blink timer must be disarmed (0 Hz) when unfocused"
+                    );
+
+                    // 2. Focus SnippetEditor -> blink timer arms
+                    let _ = handle.update(cx, |v, _, cx| {
+                        v.snippet_focused = true;
+                        v.caret_blink.reset();
+                        cx.notify();
+                    });
+                    draw_win(cx, win);
+                    assert!(
+                        handle
+                            .update(cx, |v, _, _| v.caret_blink.is_timer_armed())
+                            .unwrap(),
+                        "caret blink timer must arm when SnippetEditor is focused"
+                    );
+
+                    // 3. Select all in SnippetEditor -> caret hidden, timer disarms to 0 Hz
+                    type_str(cx, win, "hello");
+                    dispatch_ev(cx, win, ctrl_key("a"));
+                    draw_win(cx, win);
+                    assert!(
+                        !handle
+                            .update(cx, |v, _, _| v.caret_blink.is_timer_armed())
+                            .unwrap(),
+                        "caret blink timer must disarm when snippet has selection"
+                    );
+
+                    // 4. Blur SnippetEditor -> 0 Hz
+                    dispatch_ev(cx, win, key_down("escape"));
+                    dispatch_ev(cx, win, key_down("escape"));
+                    draw_win(cx, win);
+                    assert!(
+                        !handle
+                            .update(cx, |v, _, _| v.caret_blink.is_timer_armed())
+                            .unwrap(),
+                        "caret blink timer must disarm when SnippetEditor blurs"
+                    );
+
+                    // 5. Open ConfigurePin modal -> blink timer arms, Escape -> disarms to 0 Hz
+                    let _ = handle.update(cx, |v, win, cx| {
+                        v.dispatch_cmd(DropCmd::ConfigurePin, win, cx);
+                    });
+                    draw_win(cx, win);
+                    assert!(
+                        handle
+                            .update(cx, |v, _, _| v.caret_blink.is_timer_armed())
+                            .unwrap(),
+                        "caret blink timer must arm when modal text input opens"
+                    );
+                    dispatch_ev(cx, win, key_down("escape"));
+                    draw_win(cx, win);
+                    assert!(
+                        !handle
+                            .update(cx, |v, _, _| v.caret_blink.is_timer_armed())
+                            .unwrap(),
+                        "caret blink timer must disarm when modal closes"
+                    );
+
+                    passed_win.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            assert!(passed.get(), "headless caret blink test must finish");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn headless_graceful_tls_identity_error_renders_banner_without_panicking() {
+            let tmp = make_temp_dir("tls_err");
+            let dl = tmp.join("dl");
+            std::fs::create_dir_all(&dl).unwrap();
+            DropSettings {
+                alias: "TlsFailHost".into(),
+                receive_mode: ReceiveMode::AskFirst,
+                pin: None,
+                download_dir: dl.clone(),
+                port: 0,
+            }
+            .save_to_dir(&tmp)
+            .unwrap();
+
+            let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let passed_cb = std::rc::Rc::clone(&passed);
+            let cfg_dir = tmp.clone();
+
+            Application::with_platform(RenkuPlatform::new_headless(60)).run(move |cx| {
+                let theme = HaikuTheme::dark();
+                let catalog = Catalog::load(Some("fr"));
+                let launch = DropLaunchConfig {
+                    settings_dir: cfg_dir,
+                    download_dir_override: Some(dl),
+                    port_override: Some(0),
+                    use_https: true,
+                    allow_bg_handoff: false,
+                    initial_tab: DropTab::Send,
+                    initial_files: Vec::new(),
+                };
+                let bounds = Bounds::centered(None, size(px(960.0), px(620.0)), cx);
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        cx.new(|cx| {
+                            DropView::new_with_identity(
+                                theme,
+                                catalog,
+                                launch,
+                                Err("simulated TLS keygen failure".into()),
+                                window,
+                                cx,
+                            )
+                        })
+                    },
+                );
+                let passed_win = std::rc::Rc::clone(&passed_cb);
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let win: gpui::AnyWindowHandle = handle.into();
+                    draw_win(cx, win);
+
+                    let (has_id, has_err, listening) = handle
+                        .update(cx, |v, _, _| {
+                            (v.identity.is_some(), v.tls_error.is_some(), v.server_listening)
+                        })
+                        .unwrap();
+                    assert!(!has_id, "identity must be None on TLS failure");
+                    assert!(has_err, "tls_error banner must be populated on TLS failure");
+                    assert!(!listening, "server must not report listening on TLS failure");
+
+                    // Attempting HTTPS Connect by IP or HTTPS send must fail gracefully with no panic
+                    let _ = handle.update(cx, |v, _, cx| {
+                        v.connect_by_ip("127.0.0.1:53317", cx);
+                        v.snippet.set_text("hello");
+                        let peer = make_test_peer(
+                            "Remote",
+                            "127.0.0.1",
+                            53317,
+                            &"a".repeat(64),
+                            "https",
+                        );
+                        v.start_send_to_peer(peer, None, cx);
+                    });
+                    draw_win(cx, win);
+                    let (sending, has_toast) = handle
+                        .update(cx, |v, _, _| (v.sending, v.status_toast.is_some()))
+                        .unwrap();
+                    assert!(!sending);
+                    assert!(has_toast);
+
+                    passed_win.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            assert!(passed.get(), "graceful TLS failure test must finish");
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }

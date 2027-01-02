@@ -67,8 +67,9 @@ Declined	Drop		拒否
 Canceled	Drop		キャンセル
 Failed	Drop		失敗
 Incoming Transfer	Drop		受信リクエスト
-wants to send you	Drop		から送信リクエスト
-a text message	Drop		テキストメッセージ
+{sender} ({ip}) wants to send you a text message.	Drop		{sender}（{ip}）からテキストメッセージの送信リクエストがあります。
+{sender} ({ip}) wants to send you 1 file ({size}).	Drop		{sender}（{ip}）から1件のファイル（{size}）の送信リクエストがあります。
+{sender} ({ip}) wants to send you {count} files ({size}).	Drop		{sender}（{ip}）から{count}件のファイル（{size}）の送信リクエストがあります。
 Enter Recipient PIN	Drop		送信先PINを入力
 This device requires a PIN to accept transfers.	Drop		このデバイスは受信にPINが必要です。
 Connect by IP	Drop		IPで接続
@@ -77,8 +78,9 @@ Rename Device	Drop		デバイス名を変更
 Choose how this RenkuOS device appears to nearby devices.	Drop		近くのデバイスに表示される名前を設定します。
 Set Receive PIN	Drop		受信PINを設定
 Require a PIN before accepting incoming transfers. Leave empty to disable.	Drop		受信前にPINを要求します。空欄にすると無効になります。
-Listening on	Drop		待機中:
+Ready to receive	Drop		受信準備完了
 Receiving paused	Drop		受信停止中
+Receiving unavailable	Drop		受信できません
 Copied to clipboard	Drop		クリップボードにコピーしました
 Transfer complete	Drop		転送が完了しました
 Transfer declined	Drop		転送が拒否されました
@@ -102,3 +104,15 @@ PIN…	Drop		PIN…
 Device name…	Drop		デバイス名…
 IP address…	Drop		IPアドレス…
 Encrypted local sharing · Works with LocalSend	Drop	footer	暗号化ローカル共有 · LocalSend 対応
+ID {id}	Drop		ID {id}
+Device	Drop		デバイス
+Incoming Drop transfer	Drop		Dropの受信リクエスト
+Could not initialize encrypted identity. Receiving is unavailable.	Drop		暗号化IDを初期化できませんでした。受信機能は利用できません。
+Too many PIN attempts. Please wait a moment and try again.	Drop		PINの試行回数が多すぎます。しばらくしてからもう一度お試しください。
+This device requires a valid PIN.	Drop		このデバイスには正しいPINが必要です。
+The other device is busy with another transfer.	Drop		相手のデバイスは別の転送を実行中です。
+Connection timed out. Make sure both devices are on the same network.	Drop		接続がタイムアウトしました。両方のデバイスが同じネットワークにあるか確認してください。
+Could not establish an encrypted connection with this device.	Drop		このデバイスと暗号化接続を確立できませんでした。
+Nothing selected to send.	Drop		送信する項目が選択されていません。
+Text snippet is too long to send.	Drop		テキストが長すぎるため送信できません。
+Could not read one of the selected files.	Drop		選択したファイルのいずれかを読み取れませんでした。

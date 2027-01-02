@@ -74,3 +74,22 @@ fn cli_rejects_invalid_and_zero_port_arguments() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_rejects_unknown_flags_with_usage_error() {
+    let bin = env!("CARGO_BIN_EXE_renku-drop");
+    let out = Command::new(bin)
+        .args(["--unknown-option"])
+        .output()
+        .expect("failed to run renku-drop --unknown-option");
+    assert!(
+        !out.status.success(),
+        "unknown flag must exit non-zero, got {:?}",
+        out.status
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--unknown-option") && err.contains("--help"),
+        "expected usage error mentioning flag and --help, got: {err}"
+    );
+}

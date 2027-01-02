@@ -67,8 +67,9 @@ Declined	Drop		Abgelehnt
 Canceled	Drop		Abgebrochen
 Failed	Drop		Fehlgeschlagen
 Incoming Transfer	Drop		Eingehende Übertragung
-wants to send you	Drop		möchte Ihnen senden
-a text message	Drop		eine Textnachricht
+{sender} ({ip}) wants to send you a text message.	Drop		{sender} ({ip}) möchte Ihnen eine Textnachricht senden.
+{sender} ({ip}) wants to send you 1 file ({size}).	Drop		{sender} ({ip}) möchte Ihnen 1 Datei ({size}) senden.
+{sender} ({ip}) wants to send you {count} files ({size}).	Drop		{sender} ({ip}) möchte Ihnen {count} Dateien ({size}) senden.
 Enter Recipient PIN	Drop		Empfänger-PIN eingeben
 This device requires a PIN to accept transfers.	Drop		Dieses Gerät erfordert eine PIN für Übertragungen.
 Connect by IP	Drop		Per IP verbinden
@@ -77,8 +78,9 @@ Rename Device	Drop		Gerät umbenennen
 Choose how this RenkuOS device appears to nearby devices.	Drop		Wählen Sie den Namen dieses RenkuOS-Geräts im Netzwerk.
 Set Receive PIN	Drop		Empfangs-PIN festlegen
 Require a PIN before accepting incoming transfers. Leave empty to disable.	Drop		PIN für eingehende Übertragungen verlangen. Leer lassen zum Deaktivieren.
-Listening on	Drop		Empfangsbereit auf
+Ready to receive	Drop		Empfangsbereit
 Receiving paused	Drop		Empfang pausiert
+Receiving unavailable	Drop		Empfang nicht verfügbar
 Copied to clipboard	Drop		In Zwischenablage kopiert
 Transfer complete	Drop		Übertragung abgeschlossen
 Transfer declined	Drop		Übertragung abgelehnt
@@ -102,3 +104,15 @@ PIN…	Drop		PIN…
 Device name…	Drop		Gerätename…
 IP address…	Drop		IP-Adresse…
 Encrypted local sharing · Works with LocalSend	Drop	footer	Verschlüsseltes lokales Teilen · Kompatibel mit LocalSend
+ID {id}	Drop		ID {id}
+Device	Drop		Gerät
+Incoming Drop transfer	Drop		Eingehende Drop-Übertragung
+Could not initialize encrypted identity. Receiving is unavailable.	Drop		Verschlüsselte Identität konnte nicht initialisiert werden. Empfang ist nicht verfügbar.
+Too many PIN attempts. Please wait a moment and try again.	Drop		Zu viele PIN-Versuche. Bitte warten Sie einen Moment und versuchen Sie es erneut.
+This device requires a valid PIN.	Drop		Dieses Gerät erfordert eine gültige PIN.
+The other device is busy with another transfer.	Drop		Das andere Gerät führt bereits eine Übertragung durch.
+Connection timed out. Make sure both devices are on the same network.	Drop		Zeitüberschreitung bei der Verbindung. Prüfen Sie, ob beide Geräte im selben Netzwerk sind.
+Could not establish an encrypted connection with this device.	Drop		Es konnte keine verschlüsselte Verbindung zu diesem Gerät hergestellt werden.
+Nothing selected to send.	Drop		Nichts zum Senden ausgewählt.
+Text snippet is too long to send.	Drop		Der Textauszug ist zum Senden zu lang.
+Could not read one of the selected files.	Drop		Eine der ausgewählten Dateien konnte nicht gelesen werden.

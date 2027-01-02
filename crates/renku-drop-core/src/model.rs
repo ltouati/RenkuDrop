@@ -112,7 +112,10 @@ impl DropSettings {
         let json = serde_json::to_vec_pretty(&clean)
             .map_err(|e| format!("failed to serialize settings: {e}"))?;
         let path = settings_dir.join("settings.json");
-        atomic_write_private(&path, &json)
+        atomic_write_private(&path, &json)?;
+        ping_wake_socket(settings_dir, BG_WAKE_SOCKET);
+        ping_wake_socket(settings_dir, UI_WAKE_SOCKET);
+        Ok(())
     }
 
     pub fn load_default() -> Self {
@@ -906,6 +909,69 @@ fn collect_files_recursive(
         }
     }
     Ok(())
+}
+
+pub const BG_WAKE_SOCKET: &str = "bg.sock";
+pub const UI_WAKE_SOCKET: &str = "ui.sock";
+const MAX_UNIX_SOCK_PATH_BYTES: usize = 100;
+
+/// Bind a private (`0600`) local `AF_UNIX` datagram wakeup socket inside `settings_dir`.
+/// Refuses symlinks, non-socket pre-existing files, and paths exceeding `sun_path` limits.
+#[cfg(unix)]
+pub fn bind_wake_socket(
+    settings_dir: &Path,
+    socket_name: &str,
+) -> Option<(std::os::unix::net::UnixDatagram, PathBuf)> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::net::UnixDatagram;
+
+    ensure_private_or_safe_dir(settings_dir, true).ok()?;
+    let path = settings_dir.join(socket_name);
+    if path.as_os_str().len() >= MAX_UNIX_SOCK_PATH_BYTES {
+        return None;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !meta.file_type().is_socket() {
+            return None;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    let sock = UnixDatagram::bind(&path).ok()?;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    Some((sock, path))
+}
+
+/// Send a non-blocking 1-byte wakeup datagram to a local control socket inside `settings_dir`.
+#[cfg(unix)]
+pub fn ping_wake_socket(settings_dir: &Path, socket_name: &str) {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixDatagram;
+
+    let path = settings_dir.join(socket_name);
+    if path.as_os_str().len() >= MAX_UNIX_SOCK_PATH_BYTES {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return;
+    };
+    if !meta.file_type().is_socket() {
+        return;
+    }
+    if let Ok(sock) = UnixDatagram::unbound() {
+        let _ = sock.set_nonblocking(true);
+        let _ = sock.send_to(b"w", &path);
+    }
+}
+
+/// Safely remove a wakeup socket file created by `bind_wake_socket`.
+#[cfg(unix)]
+pub fn remove_wake_socket(path: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]

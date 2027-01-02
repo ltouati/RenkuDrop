@@ -19,7 +19,7 @@ Send	Drop		Envoyer
 Receive	Drop		Recevoir
 History	Drop		Historique
 Ask First	Drop		Demander
-Quick Save	Drop		Enreg. rapide
+Quick Save	Drop		Réception auto
 Off	Drop		Désactivé
 Rescan Nearby Devices	Drop		Rechercher les appareils
 Clear History	Drop		Effacer l’historique
@@ -67,8 +67,9 @@ Declined	Drop		Refusé
 Canceled	Drop		Annulé
 Failed	Drop		Échec
 Incoming Transfer	Drop		Transfert entrant
-wants to send you	Drop		souhaite vous envoyer
-a text message	Drop		un message texte
+{sender} ({ip}) wants to send you a text message.	Drop		{sender} ({ip}) souhaite vous envoyer un message texte.
+{sender} ({ip}) wants to send you 1 file ({size}).	Drop		{sender} ({ip}) souhaite vous envoyer 1 fichier ({size}).
+{sender} ({ip}) wants to send you {count} files ({size}).	Drop		{sender} ({ip}) souhaite vous envoyer {count} fichiers ({size}).
 Enter Recipient PIN	Drop		Saisir le PIN du destinataire
 This device requires a PIN to accept transfers.	Drop		Cet appareil exige un code PIN pour accepter les transferts.
 Connect by IP	Drop		Connexion par IP
@@ -77,8 +78,9 @@ Rename Device	Drop		Renommer l’appareil
 Choose how this RenkuOS device appears to nearby devices.	Drop		Choisissez le nom affiché aux appareils à proximité.
 Set Receive PIN	Drop		Définir le code PIN
 Require a PIN before accepting incoming transfers. Leave empty to disable.	Drop		Exiger un code PIN pour les transferts entrants. Laissez vide pour désactiver.
-Listening on	Drop		En écoute sur
+Ready to receive	Drop		Prêt à recevoir
 Receiving paused	Drop		Réception en pause
+Receiving unavailable	Drop		Réception indisponible
 Copied to clipboard	Drop		Copié dans le presse-papiers
 Transfer complete	Drop		Transfert terminé
 Transfer declined	Drop		Transfert refusé
@@ -102,3 +104,15 @@ PIN…	Drop		Code PIN…
 Device name…	Drop		Nom de l’appareil…
 IP address…	Drop		Adresse IP…
 Encrypted local sharing · Works with LocalSend	Drop	footer	Partage local chiffré · Compatible LocalSend
+ID {id}	Drop		ID {id}
+Device	Drop		Appareil
+Incoming Drop transfer	Drop		Transfert Drop entrant
+Could not initialize encrypted identity. Receiving is unavailable.	Drop		Impossible d’initialiser l’identité chiffrée. La réception est indisponible.
+Too many PIN attempts. Please wait a moment and try again.	Drop		Trop de tentatives de code PIN. Veuillez patienter avant de réessayer.
+This device requires a valid PIN.	Drop		Cet appareil exige un code PIN valide.
+The other device is busy with another transfer.	Drop		L’autre appareil est occupé par un autre transfert.
+Connection timed out. Make sure both devices are on the same network.	Drop		Délai de connexion dépassé. Vérifiez que les deux appareils sont sur le même réseau.
+Could not establish an encrypted connection with this device.	Drop		Impossible d’établir une connexion chiffrée avec cet appareil.
+Nothing selected to send.	Drop		Aucun élément sélectionné à envoyer.
+Text snippet is too long to send.	Drop		Le texte est trop long pour être envoyé.
+Could not read one of the selected files.	Drop		Impossible de lire l’un des fichiers sélectionnés.

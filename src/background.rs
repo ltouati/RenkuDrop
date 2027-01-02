@@ -6,9 +6,10 @@
 use crate::i18n::{APP_SIGNATURE, Catalog};
 use renku_drop_core::discovery::{DiscoveryConfig, start_discovery};
 use renku_drop_core::model::{
-    DropSettings, LOCALSEND_DEFAULT_PORT, MAX_HISTORY_ENTRIES, MAX_TEXT_SNIPPET_BYTES,
-    ReceiveMode, TransferHistoryEntry, TransferOutcome, atomic_write_private, format_bytes,
-    is_regular_file_nofollow, load_history, random_hex, sanitize_display_text,
+    BG_WAKE_SOCKET, DropSettings, LOCALSEND_DEFAULT_PORT, MAX_HISTORY_ENTRIES,
+    MAX_TEXT_SNIPPET_BYTES, ReceiveMode, TransferHistoryEntry, TransferOutcome,
+    atomic_write_private, bind_wake_socket, format_bytes, is_regular_file_nofollow, load_history,
+    ping_wake_socket, random_hex, remove_wake_socket, sanitize_display_text,
     sanitize_display_text_capped, sanitize_multiline_text, save_history,
 };
 use renku_drop_core::protocol::{IncomingOffer, OfferDecision, ServerEvent, start_drop_server};
@@ -28,9 +29,16 @@ const ALERT_TIMEOUT: Duration = Duration::from_secs(55);
 const NOTIFY_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING_NOTIFY_CHILDREN: usize = 8;
-const POLL_INTERVAL: Duration = Duration::from_millis(120);
+const NOTIFY_REAP_INTERVAL: Duration = Duration::from_millis(500);
+const EXTERNAL_SETTINGS_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 const BIND_RETRY_ATTEMPTS: usize = 10;
 const BIND_RETRY_DELAY: Duration = Duration::from_millis(60);
+
+enum BgEvent {
+    Server(ServerEvent),
+    ControlWake,
+    ServerClosed,
+}
 
 #[derive(Debug, Clone)]
 pub struct BackgroundConfig {
@@ -55,6 +63,7 @@ pub fn file_change_sig(path: &Path) -> Option<(SystemTime, u64, u64)> {
 pub fn signal_gui_takeover(settings_dir: &Path) {
     let nonce = random_hex(8).unwrap_or_else(|_| "takeover".to_string());
     let _ = atomic_write_private(&settings_dir.join(GUI_TAKEOVER_FILE), nonce.as_bytes());
+    ping_wake_socket(settings_dir, BG_WAKE_SOCKET);
 }
 
 /// Spawn `/boot/system/apps/Drop --background` detached if the binary exists (regular file)
@@ -121,13 +130,13 @@ pub fn format_alert_prompt(catalog: &Catalog, offer: &IncomingOffer) -> String {
     let alias = sanitize_display_text_capped(&offer.sender_alias, 48);
     let ip = sanitize_display_text_capped(&offer.sender_ip, 45);
     let fp = format_short_fingerprint(&offer.sender_fingerprint);
-    let mut lines = vec![
-        format!(
-            "{} ({ip}) · ID {fp}",
-            if alias.is_empty() { "Device" } else { &alias }
-        ),
-        String::new(),
-    ];
+    let id_badge = catalog.tr_fmt("ID {id}", &[("{id}", &fp)]);
+    let sender = if alias.is_empty() {
+        catalog.tr("Device")
+    } else {
+        &alias
+    };
+    let mut lines = vec![format!("{sender} ({ip}) · {id_badge}"), String::new()];
     if let Some(ref txt) = offer.text_preview {
         let preview = sanitize_display_text_capped(txt, 140);
         lines.push(format!("{}:", catalog.tr("Incoming Transfer")));
@@ -143,7 +152,7 @@ pub fn format_alert_prompt(catalog: &Catalog, offer: &IncomingOffer) -> String {
             lines.push(format!("+ {} …", offer.files.len() - 4));
         }
     }
-    sanitize_cli_arg(&lines.join("\n"), 420, "Incoming Drop transfer")
+    sanitize_cli_arg(&lines.join("\n"), 420, catalog.tr("Incoming Drop transfer"))
 }
 
 /// Haiku `/boot/system/bin/alert <text> <Decline> <Accept>` exits 0 for button 1 (Decline)
@@ -303,7 +312,7 @@ fn send_haiku_notification(
     } else {
         format!("{} ({})", entry.summary, format_bytes(entry.total_bytes))
     };
-    let body = sanitize_cli_arg(&body_raw, 160, "Transfer complete");
+    let body = sanitize_cli_arg(&body_raw, 160, catalog.tr("Transfer complete"));
     if let Ok(child) = Command::new(bin)
         .arg("--type")
         .arg("information")
@@ -384,6 +393,7 @@ pub fn run_background_receiver(
     let Some(mut server) = server_handle else {
         return Ok(());
     };
+    drop(server_tx);
     let active_port = server.local_addr.port();
     if let Some(tx) = bound_addr_tx {
         let _ = tx.send(server.local_addr);
@@ -402,6 +412,52 @@ pub fn run_background_receiver(
     );
 
     let stop = external_stop.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let (bg_tx, bg_rx) = mpsc::sync_channel::<BgEvent>(256);
+
+    // Event-driven relay thread: blocks on `server_rx.recv()` with 0 Hz idle CPU.
+    let srv_bg_tx = bg_tx.clone();
+    let srv_relay = std::thread::Builder::new()
+        .name("renku-drop-bg-srv-relay".to_string())
+        .spawn(move || {
+            while let Ok(ev) = server_rx.recv() {
+                if srv_bg_tx.send(BgEvent::Server(ev)).is_err() {
+                    break;
+                }
+            }
+            let _ = srv_bg_tx.send(BgEvent::ServerClosed);
+        })
+        .ok();
+
+    // Event-driven control socket thread: blocks on `UnixDatagram::recv()` (0 Hz idle CPU)
+    // and wakes immediately (<1ms) on GUI takeover or settings changes from Control Center.
+    let wake_sock_pair = bind_wake_socket(&cfg.settings_dir, BG_WAKE_SOCKET);
+    let (wake_sock_path, wake_thread) = match wake_sock_pair {
+        Some((sock, path)) => {
+            let wake_bg_tx = bg_tx.clone();
+            let stop_wake = Arc::clone(&stop);
+            let h = std::thread::Builder::new()
+                .name("renku-drop-bg-wake".to_string())
+                .spawn(move || {
+                    let mut buf = [0u8; 8];
+                    while !stop_wake.load(Ordering::Relaxed) {
+                        match sock.recv(&mut buf) {
+                            Ok(_) => {
+                                if stop_wake.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let _ = wake_bg_tx.try_send(BgEvent::ControlWake);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok();
+            (Some(path), h)
+        }
+        None => (None, None),
+    };
+    drop(bg_tx);
+
     let offer_busy = Arc::new(AtomicBool::new(false));
     let mut active_alert_thread: Option<std::thread::JoinHandle<()>> = None;
     let mut pending_notify_children: Vec<(Child, Instant)> = Vec::new();
@@ -420,7 +476,7 @@ pub fn run_background_receiver(
             break;
         }
 
-        // 2. Live sync settings.json changes from Control Center widget.
+        // 2. Live sync settings.json changes from Control Center widget or external writers.
         let cur_sig = file_change_sig(&settings_path);
         if cur_sig.is_some() && cur_sig != settings_sig {
             settings_sig = cur_sig;
@@ -440,9 +496,15 @@ pub fn run_background_receiver(
             }
         }
 
-        // 3. Process incoming offers and completed transfers.
-        match server_rx.recv_timeout(POLL_INTERVAL) {
-            Ok(ServerEvent::IncomingOffer(offer)) => {
+        // 3. Block until a server event or control-socket wakeup arrives (falling back
+        // at 1 Hz only for raw shell writes to settings.json that skip the control socket).
+        let wait_timeout = if !pending_notify_children.is_empty() {
+            NOTIFY_REAP_INTERVAL
+        } else {
+            EXTERNAL_SETTINGS_SYNC_INTERVAL
+        };
+        match bg_rx.recv_timeout(wait_timeout) {
+            Ok(BgEvent::Server(ServerEvent::IncomingOffer(offer))) => {
                 if offer_busy
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
@@ -469,7 +531,7 @@ pub fn run_background_receiver(
                     }
                 }
             }
-            Ok(ServerEvent::Completed(entry)) => {
+            Ok(BgEvent::Server(ServerEvent::Completed(entry))) => {
                 let mut hist = load_history(&cfg.settings_dir);
                 hist.insert(0, entry.clone());
                 hist.truncate(MAX_HISTORY_ENTRIES);
@@ -485,18 +547,30 @@ pub fn run_background_receiver(
                     send_haiku_notification(&catalog, &entry, &mut pending_notify_children);
                 }
             }
-            Ok(ServerEvent::PeerRegistered(_))
-            | Ok(ServerEvent::Progress(_))
-            | Ok(ServerEvent::ClearProgress(_))
-            | Ok(ServerEvent::StatusNote(_))
+            Ok(BgEvent::Server(ServerEvent::PeerRegistered(_)))
+            | Ok(BgEvent::Server(ServerEvent::Progress(_)))
+            | Ok(BgEvent::Server(ServerEvent::ClearProgress(_)))
+            | Ok(BgEvent::Server(ServerEvent::StatusNote(_)))
+            | Ok(BgEvent::ControlWake)
             | Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(BgEvent::ServerClosed) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
     stop.store(true, Ordering::SeqCst);
+    ping_wake_socket(&cfg.settings_dir, BG_WAKE_SOCKET);
+    drop(bg_rx);
     discovery.stop();
     server.stop();
+    if let Some(handle) = srv_relay {
+        let _ = handle.join();
+    }
+    if let Some(handle) = wake_thread {
+        let _ = handle.join();
+    }
+    if let Some(ref path) = wake_sock_path {
+        remove_wake_socket(path);
+    }
     if let Some(handle) = active_alert_thread.take() {
         let _ = handle.join();
     }

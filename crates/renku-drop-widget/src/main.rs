@@ -5,38 +5,64 @@
 
 use renku_drop_core::model::{
     DropSettings, ReceiveMode, default_settings_dir, detect_system_locale,
-    is_regular_file_nofollow,
+    is_regular_file_nofollow, sanitize_display_text,
 };
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn localized_mode_subtitle(mode: ReceiveMode, locale: &str) -> &'static str {
-    match (locale, mode) {
-        ("fr", ReceiveMode::AskFirst) => "Demander",
-        ("fr", ReceiveMode::QuickSave) => "Réception auto",
-        ("fr", ReceiveMode::Off) => "Désactivé",
-        ("de", ReceiveMode::AskFirst) => "Nachfragen",
-        ("de", ReceiveMode::QuickSave) => "Schnell speichern",
-        ("de", ReceiveMode::Off) => "Aus",
-        ("es", ReceiveMode::AskFirst) => "Preguntar",
-        ("es", ReceiveMode::QuickSave) => "Guardado rápido",
-        ("es", ReceiveMode::Off) => "Desactivado",
-        ("ja", ReceiveMode::AskFirst) => "毎回確認",
-        ("ja", ReceiveMode::QuickSave) => "自動保存",
-        ("ja", ReceiveMode::Off) => "オフ",
-        (_, ReceiveMode::AskFirst) => "Ask First",
-        (_, ReceiveMode::QuickSave) => "Quick Save",
-        (_, ReceiveMode::Off) => "Off",
+const EN_CATKEYS: &str = include_str!("../../../data/catalogs/en.catkeys");
+const FR_CATKEYS: &str = include_str!("../../../data/catalogs/fr.catkeys");
+const DE_CATKEYS: &str = include_str!("../../../data/catalogs/de.catkeys");
+const ES_CATKEYS: &str = include_str!("../../../data/catalogs/es.catkeys");
+const JA_CATKEYS: &str = include_str!("../../../data/catalogs/ja.catkeys");
+
+fn lookup_catkey(raw: &str, target_key: &str) -> Option<String> {
+    for (idx, line) in raw.lines().enumerate() {
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(4, '\t');
+        let Some(key) = parts.next() else { continue };
+        if key != target_key {
+            continue;
+        }
+        let _ctx = parts.next();
+        let _comment = parts.next();
+        if let Some(val) = parts.next()
+            && !val.is_empty()
+        {
+            return Some(sanitize_display_text(val));
+        }
     }
+    None
+}
+
+fn localized_tr(key: &str, locale: &str) -> String {
+    let embedded = match locale {
+        "fr" => Some(FR_CATKEYS),
+        "de" => Some(DE_CATKEYS),
+        "es" => Some(ES_CATKEYS),
+        "ja" => Some(JA_CATKEYS),
+        _ => None,
+    };
+    embedded
+        .and_then(|raw| lookup_catkey(raw, key))
+        .or_else(|| lookup_catkey(EN_CATKEYS, key))
+        .unwrap_or_else(|| key.to_string())
+}
+
+fn localized_mode_subtitle(mode: ReceiveMode, locale: &str) -> String {
+    localized_tr(mode.label_key(), locale)
 }
 
 fn render_widget_json(settings: &DropSettings, locale: &str) -> String {
     let active = settings.receive_mode.is_accepting();
+    let title = localized_tr("Drop", locale);
     let subtitle = localized_mode_subtitle(settings.receive_mode, locale);
     let obj = serde_json::json!({
         "id": "renku-drop",
         "kind": "toggle",
-        "title": "Drop",
+        "title": title,
         "subtitle": subtitle,
         "icon": "wifi",
         "active": active,
@@ -139,7 +165,7 @@ mod tests {
         assert_eq!(v0["subtitle"], "Ask First");
         assert_eq!(v0["active"], true);
 
-        // Localized French subtitle renders cleanly
+        // Localized French subtitle renders cleanly from shared .catkeys
         let fr0 = handle_invocation_with_locale(&dir, &["--render".into()], "fr").unwrap();
         let vfr: serde_json::Value = serde_json::from_str(&fr0).unwrap();
         assert_eq!(vfr["subtitle"], "Demander");
@@ -150,6 +176,10 @@ mod tests {
         let v1: serde_json::Value = serde_json::from_str(&r1).unwrap();
         assert_eq!(v1["subtitle"], "Quick Save");
         assert_eq!(v1["active"], true);
+
+        let fr1 = handle_invocation_with_locale(&dir, &["--render".into()], "fr").unwrap();
+        let vfr1: serde_json::Value = serde_json::from_str(&fr1).unwrap();
+        assert_eq!(vfr1["subtitle"], "Réception auto");
 
         // Toggle 2: QuickSave -> Off
         let r2 = handle_invocation_with_locale(&dir, &["--action".into(), "toggle".into()], "en")

@@ -67,8 +67,9 @@ Declined	Drop		Declined
 Canceled	Drop		Canceled
 Failed	Drop		Failed
 Incoming Transfer	Drop		Incoming Transfer
-wants to send you	Drop		wants to send you
-a text message	Drop		a text message
+{sender} ({ip}) wants to send you a text message.	Drop		{sender} ({ip}) wants to send you a text message.
+{sender} ({ip}) wants to send you 1 file ({size}).	Drop		{sender} ({ip}) wants to send you 1 file ({size}).
+{sender} ({ip}) wants to send you {count} files ({size}).	Drop		{sender} ({ip}) wants to send you {count} files ({size}).
 Enter Recipient PIN	Drop		Enter Recipient PIN
 This device requires a PIN to accept transfers.	Drop		This device requires a PIN to accept transfers.
 Connect by IP	Drop		Connect by IP
@@ -77,8 +78,9 @@ Rename Device	Drop		Rename Device
 Choose how this RenkuOS device appears to nearby devices.	Drop		Choose how this RenkuOS device appears to nearby devices.
 Set Receive PIN	Drop		Set Receive PIN
 Require a PIN before accepting incoming transfers. Leave empty to disable.	Drop		Require a PIN before accepting incoming transfers. Leave empty to disable.
-Listening on	Drop		Listening on
+Ready to receive	Drop		Ready to receive
 Receiving paused	Drop		Receiving paused
+Receiving unavailable	Drop		Receiving unavailable
 Copied to clipboard	Drop		Copied to clipboard
 Transfer complete	Drop		Transfer complete
 Transfer declined	Drop		Transfer declined
@@ -102,3 +104,15 @@ PIN…	Drop		PIN…
 Device name…	Drop		Device name…
 IP address…	Drop		IP address…
 Encrypted local sharing · Works with LocalSend	Drop	footer	Encrypted local sharing · Works with LocalSend
+ID {id}	Drop		ID {id}
+Device	Drop		Device
+Incoming Drop transfer	Drop		Incoming Drop transfer
+Could not initialize encrypted identity. Receiving is unavailable.	Drop		Could not initialize encrypted identity. Receiving is unavailable.
+Too many PIN attempts. Please wait a moment and try again.	Drop		Too many PIN attempts. Please wait a moment and try again.
+This device requires a valid PIN.	Drop		This device requires a valid PIN.
+The other device is busy with another transfer.	Drop		The other device is busy with another transfer.
+Connection timed out. Make sure both devices are on the same network.	Drop		Connection timed out. Make sure both devices are on the same network.
+Could not establish an encrypted connection with this device.	Drop		Could not establish an encrypted connection with this device.
+Nothing selected to send.	Drop		Nothing selected to send.
+Text snippet is too long to send.	Drop		Text snippet is too long to send.
+Could not read one of the selected files.	Drop		Could not read one of the selected files.

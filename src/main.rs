@@ -85,26 +85,36 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
     };
 
     let mut i = 0;
+    let mut after_double_dash = false;
     while i < args.len() {
+        if after_double_dash {
+            parsed.initial_files.push(PathBuf::from(&args[i]));
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_double_dash = true;
+            }
             "--dark" => parsed.force_dark = Some(true),
             "--light" => parsed.force_dark = Some(false),
             "--background" => parsed.background_mode = true,
             "--plain-http" => parsed.use_https = false,
             "--tab" => {
-                if let Some(v) = args.get(i + 1) {
-                    parsed.initial_tab = match v.as_str() {
-                        "send" => DropTab::Send,
-                        "receive" => DropTab::Receive,
-                        "history" => DropTab::History,
-                        other => {
-                            return Err(format!(
-                                "Unknown --tab value '{other}' (send|receive|history)"
-                            ));
-                        }
-                    };
-                    i += 1;
-                }
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--tab requires <send|receive|history>".to_string());
+                };
+                parsed.initial_tab = match v.as_str() {
+                    "send" => DropTab::Send,
+                    "receive" => DropTab::Receive,
+                    "history" => DropTab::History,
+                    other => {
+                        return Err(format!(
+                            "Unknown --tab value '{other}' (send|receive|history)"
+                        ));
+                    }
+                };
+                i += 1;
             }
             "--probe" => {
                 if let Some(v) = args.get(i + 1) {
@@ -131,28 +141,32 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                 }
             }
             "--pin" => {
-                if let Some(v) = args.get(i + 1) {
-                    parsed.pin_arg = Some(v.clone());
-                    i += 1;
-                }
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--pin requires <pin>".to_string());
+                };
+                parsed.pin_arg = Some(v.clone());
+                i += 1;
             }
             "--locale" => {
-                if let Some(v) = args.get(i + 1) {
-                    parsed.locale_override = Some(v.clone());
-                    i += 1;
-                }
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--locale requires <code>".to_string());
+                };
+                parsed.locale_override = Some(v.clone());
+                i += 1;
             }
             "--settings-dir" => {
-                if let Some(v) = args.get(i + 1) {
-                    parsed.settings_dir = Some(PathBuf::from(v));
-                    i += 1;
-                }
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--settings-dir requires <dir>".to_string());
+                };
+                parsed.settings_dir = Some(PathBuf::from(v));
+                i += 1;
             }
             "--download-dir" => {
-                if let Some(v) = args.get(i + 1) {
-                    parsed.download_dir_override = Some(PathBuf::from(v));
-                    i += 1;
-                }
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--download-dir requires <dir>".to_string());
+                };
+                parsed.download_dir_override = Some(PathBuf::from(v));
+                i += 1;
             }
             "--port" => {
                 let Some(v) = args.get(i + 1) else {
@@ -172,10 +186,14 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                 parsed.show_help = true;
                 return Ok(parsed);
             }
-            other if !other.starts_with('-') => {
+            unknown if unknown.starts_with('-') => {
+                return Err(format!(
+                    "Unknown option '{unknown}'. Run with --help for usage."
+                ));
+            }
+            other => {
                 parsed.initial_files.push(PathBuf::from(other));
             }
-            _ => {}
         }
         i += 1;
     }
@@ -483,5 +501,25 @@ mod cli_unit_tests {
         assert_eq!(ok.port_override, Some(53318));
         assert!(!ok.use_https);
         assert_eq!(ok.initial_files, vec![PathBuf::from("/tmp/sample.txt")]);
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_unknown_flags_and_missing_values() {
+        let err_unknown = parse_cli_args(&to_args(&["--bogus-flag"])).unwrap_err();
+        assert!(err_unknown.contains("--bogus-flag"));
+        assert!(err_unknown.contains("--help"));
+
+        let err_short = parse_cli_args(&to_args(&["-z"])).unwrap_err();
+        assert!(err_short.contains("-z"));
+
+        assert!(parse_cli_args(&to_args(&["--tab"])).is_err());
+        assert!(parse_cli_args(&to_args(&["--pin"])).is_err());
+        assert!(parse_cli_args(&to_args(&["--locale"])).is_err());
+        assert!(parse_cli_args(&to_args(&["--settings-dir"])).is_err());
+        assert!(parse_cli_args(&to_args(&["--download-dir"])).is_err());
+
+        // `--` allows file paths beginning with `-`
+        let dash_file = parse_cli_args(&to_args(&["--", "-weird.txt"])).unwrap();
+        assert_eq!(dash_file.initial_files, vec![PathBuf::from("-weird.txt")]);
     }
 }
